@@ -28,6 +28,7 @@ from instagrapi.exceptions import LoginRequired
 
 from . import db
 from . import integrity
+from .jobs import JobCancelled
 
 log = logging.getLogger("igarchive")
 
@@ -35,10 +36,25 @@ log = logging.getLogger("igarchive")
 # so each worker thread gets its own client bound to the same saved session.
 # 10-15 posts in flight is aggressive but tolerated for read-only endpoints.
 MAX_WORKERS = 12
+
+# instagrapi's default HTTP timeout is 1 SECOND with silent internal retries,
+# which lets a dropped connection hang a worker for many minutes without ever
+# raising. Give requests a real timeout so failures surface and unwind.
+REQUEST_TIMEOUT = 15
+
 _tls = threading.local()
 
 ProgressFn = Callable[[float, str], None]
+IsCancelledFn = Callable[[], bool]
 NOOP: ProgressFn = lambda pct, msg: None
+NO_CANCEL: IsCancelledFn = lambda: False
+
+
+def _check_cancel(cancel: Optional[IsCancelledFn]) -> None:
+    """Raise JobCancelled at a safe checkpoint (between HTTP requests) when
+    the user cancelled the job or the watchdog flagged a stalled worker."""
+    if cancel and cancel():
+        raise JobCancelled()
 
 SESSION_FILENAME = "ig_session.json"
 
@@ -117,6 +133,7 @@ class InstagramArchiver:
 
         self.client = Client()
         self.client.delay_range = [0.3, 1.0]  # light delay; parallelism handled per-thread
+        self.client.request_timeout = REQUEST_TIMEOUT
         if os.path.exists(self.session_path):
             try:
                 self.client.load_settings(self.session_path)
@@ -133,6 +150,7 @@ class InstagramArchiver:
         if cl is None:
             cl = Client()
             cl.delay_range = [0.3, 1.0]
+            cl.request_timeout = REQUEST_TIMEOUT
             if os.path.exists(self.session_path):
                 try:
                     cl.load_settings(self.session_path)
@@ -147,6 +165,7 @@ class InstagramArchiver:
         """An anonymous client for public pages (no session needed)."""
         c = Client()
         c.delay_range = [1, 3]
+        c.request_timeout = REQUEST_TIMEOUT
         return c
 
     def _pick_client(self, guest: bool) -> Client:
@@ -199,7 +218,8 @@ class InstagramArchiver:
     # ---------------- archiving ----------------
 
     def archive_user(self, username: str, amount: int, progress: ProgressFn = NOOP,
-                     guest: bool = False, activity=None) -> dict:
+                     guest: bool = False, activity=None,
+                     cancel: IsCancelledFn = NO_CANCEL) -> dict:
         # Decide the client up front: a logged-in session when available,
         # otherwise guest mode (works for public pages only).
         if not guest and self.is_logged_in():
@@ -244,7 +264,7 @@ class InstagramArchiver:
 
         stats = self._archive_posts_parallel(
             source_id, medias, progress, base=6.0, span=84.0,
-            label=f"Archiving @{username}", activity=activity)
+            label=f"Archiving @{username}", activity=activity, cancel=cancel)
 
         conn = db.get_conn(self.data_dir)
         conn.execute(
@@ -260,7 +280,8 @@ class InstagramArchiver:
 
     def _archive_posts_parallel(self, source_id: str, medias: list,
                                 progress: ProgressFn, base: float, span: float,
-                                label: str, activity=None) -> dict:
+                                label: str, activity=None,
+                                cancel: IsCancelledFn = NO_CANCEL) -> dict:
         """Archive a batch of posts with a thread pool (MAX_WORKERS workers,
         each with its own client). Returns {'archived', 'failed', 'new_comments'}.
         Each worker's current post is reported through `activity` so the UI
@@ -271,21 +292,33 @@ class InstagramArchiver:
         done = 0
 
         def work(m):
+            _check_cancel(cancel)
             pk = str(_a(m, "pk"))
             if activity:
                 activity(pk, f"post {pk}: media + comments")
             cl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
-                res = self._archive_post(source_id, m, download=True, client=cl)
+                def tick(fetched, page=None):
+                    if activity:
+                        msg = (f"post {pk}: {fetched} comments fetched"
+                               + (f" (page {page})" if page else ""))
+                        activity(pk, msg)
+                res = self._archive_post(source_id, m, download=True, client=cl,
+                                         cancel=cancel, tick=tick)
                 if activity:
                     activity(pk, None)
                 return res
+            except JobCancelled:
+                if activity:
+                    activity(pk, None)
+                raise
             except Exception as e:
                 log.warning("post %s failed: %s", _a(m, "pk"), e)
                 if activity:
                     activity(pk, f"post {pk}: FAILED — {str(e)[:60]}")
                     # leave the failed tile up briefly via the message; next
                     # progress tick clears it below
+
                 return {"error": str(e)}
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -307,7 +340,7 @@ class InstagramArchiver:
         return stats
 
     def refresh_user(self, source_id: str, progress: ProgressFn = NOOP,
-                     activity=None) -> dict:
+                     activity=None, cancel: IsCancelledFn = NO_CANCEL) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "instagram":
@@ -392,12 +425,15 @@ class InstagramArchiver:
                         medias.append(m)
             stats = self._archive_posts_parallel(
                 source_id, medias, progress, base=60.0, span=25.0,
-                label="Refreshing changed", activity=activity)
+                label="Refreshing changed", activity=activity, cancel=cancel)
             repaired_count = stats["failed"]
+
+        _check_cancel(cancel)
 
         # --- 4. Comment sweep for EVERY archived post (parallel) ---
         new_comments = self._refresh_all_comments_parallel(
-            all_pks, progress, base=85.0, span=13.0, activity=activity)
+            all_pks, progress, base=85.0, span=13.0, activity=activity,
+            cancel=cancel)
 
         conn.execute(
             "UPDATE sources SET last_refreshed = ? WHERE id = ?",
@@ -522,7 +558,8 @@ class InstagramArchiver:
 
     def _refresh_all_comments_parallel(self, pks: list, progress: ProgressFn,
                                        base: float, span: float,
-                                       activity=None) -> int:
+                                       activity=None,
+                                       cancel: IsCancelledFn = NO_CANCEL) -> int:
         """Sweep comments for every archived post, in parallel."""
         total = len(pks)
         total_new = 0
@@ -530,11 +567,20 @@ class InstagramArchiver:
         done = 0
 
         def work(pk):
+            _check_cancel(cancel)
             if activity:
                 activity(f"c{pk}", f"post {pk}: comments")
             wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
-                return self._refresh_post_comments("ig:", pk, client=wcl)
+                def tick(fetched, page=None):
+                    if activity:
+                        msg = (f"post {pk}: {fetched} comments fetched"
+                               + (f" (page {page})" if page else ""))
+                        activity(f"c{pk}", msg)
+                return self._refresh_post_comments("ig:", pk, client=wcl,
+                                                   cancel=cancel, tick=tick)
+            except JobCancelled:
+                raise
             except Exception as e:
                 log.warning("comment sweep %s failed: %s", pk, e)
                 return 0
@@ -590,10 +636,12 @@ class InstagramArchiver:
         })
 
     def _archive_post(self, source_id: str, m, download: bool,
-                      client: Optional[Client] = None) -> dict:
+                      client: Optional[Client] = None,
+                      cancel: IsCancelledFn = NO_CANCEL, tick=None) -> dict:
         conn = db.get_conn(self.data_dir)
         post_id = f"ig:{_a(m, 'pk')}"
         new_comments = 0
+        _check_cancel(cancel)
 
         # tags: people tagged on the media + @mentions in the caption.
         # All attribute access goes through _a(): fields that don't exist in
@@ -663,7 +711,8 @@ class InstagramArchiver:
                 log.warning("media download failed for %s: %s", post_id, e)
                 db.replace_media(conn, post_id, self._urls_only(post_id, m))
 
-        new_comments = self._refresh_post_comments(source_id, m.pk, client=client)
+        new_comments = self._refresh_post_comments(source_id, m.pk, client=client,
+                                                   cancel=cancel, tick=tick)
         return {"archived": True, "new_comments": new_comments}
 
     def _cl(self, client: Optional[Client] = None) -> Client:
@@ -730,22 +779,29 @@ class InstagramArchiver:
             product_type="feed", thumbnail_url=emb.get("display_url"),
             video_url=emb.get("video_url"), resources=[])
 
-    def _raw_comment_chunks(self, media_pk, client=None, max_pages: int = MAX_COMMENT_PAGES):
+    def _raw_comment_chunks(self, media_pk, client=None,
+                            max_pages: int = MAX_COMMENT_PAGES,
+                            cancel: IsCancelledFn = NO_CANCEL):
         """Yield raw comment dicts from the private endpoint. We bypass
         instagrapi's Comment model because it drops the GIF/sticker 'media'
         payload we want to archive."""
         cl = self._cl(client)
         next_min = None
         last_cursor = None
+        pages_done = 0
         for _ in range(max_pages):
+            _check_cancel(cancel)
             try:
                 params = {"min_id": next_min} if next_min else None
                 result = cl.private_request(
                     f"media/{cl.media_id(str(media_pk))}/comments/", params)
+            except JobCancelled:
+                raise
             except Exception:
                 break
             batch = result.get("comments") or []
-            yield batch
+            pages_done += 1
+            yield batch, pages_done
             next_min = result.get("next_min_id")
             more = (result.get("has_more_headload_comments")
                     or result.get("has_more_comments")) and bool(next_min)
@@ -779,12 +835,16 @@ class InstagramArchiver:
         return None, None
 
     def _refresh_post_comments(self, source_id: str, media_pk,
-                               client=None, max_pages: int = MAX_COMMENT_PAGES) -> int:
+                               client=None, max_pages: int = MAX_COMMENT_PAGES,
+                               cancel: IsCancelledFn = NO_CANCEL, tick=None) -> int:
         conn = db.get_conn(self.data_dir)
         post_id = f"ig:{media_pk}"
         new_count = 0
         now = _utcnow()
-        for batch in self._raw_comment_chunks(media_pk, client, max_pages):
+        fetched = 0
+        pages_done = 0
+        for batch, _pg in self._raw_comment_chunks(media_pk, client, max_pages,
+                                                   cancel=cancel):
             for c in batch:
                 if not isinstance(c, dict) or not c.get("pk"):
                     continue
@@ -831,6 +891,9 @@ class InstagramArchiver:
                 })
                 if first:
                     new_count += 1
+            fetched += len(batch)
+            if tick:
+                tick(fetched, pages_done)
             conn.commit()
         return new_count
 

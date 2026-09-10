@@ -100,6 +100,7 @@ button:disabled { opacity: .5; cursor: default; }
 #jobLine { font-weight: 600; }
 #jobLine.running { color: var(--accent2); }
 #jobLine.error { color: var(--danger); }
+#jobCancel { margin-left: 10px; font-size: 12px; padding: 3px 10px; }
 
 .job-bar {
   margin-top: 8px; height: 8px; border-radius: 999px;

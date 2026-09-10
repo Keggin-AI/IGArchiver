@@ -185,6 +185,24 @@ function watchJob(jid) {
   const barWrap = $("#jobBarWrap");
   const bar = $("#jobBar");
   const tiles = $("#workerTiles");
+  // Cancel button for the running job
+  let cancelBtn = $("#jobCancel");
+  if (!cancelBtn) {
+    cancelBtn = document.createElement("button");
+    cancelBtn.id = "jobCancel";
+    cancelBtn.className = "danger";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelling…";
+      try { await api(`/api/jobs/${jid}/cancel`, { method: "POST" }); }
+      catch (e) { toast(e.message, true); cancelBtn.disabled = false; cancelBtn.textContent = "Cancel"; }
+    });
+    line.after(cancelBtn);
+  }
+  cancelBtn.classList.remove("hidden");
+  cancelBtn.disabled = false;
+  cancelBtn.textContent = "Cancel";
   line.className = "status-line running";
   barWrap.classList.remove("hidden");
   bar.style.width = "0%";
@@ -211,12 +229,13 @@ function watchJob(jid) {
         }
         tile.querySelector(".wt-msg").textContent = act[w].msg;
       });
-      if (j.status === "done" || j.status === "error") {
+      if (j.status === "done" || j.status === "error" || j.status === "cancelled") {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
-        line.classList.toggle("error", j.status === "error");
+        line.classList.toggle("error", j.status !== "done");
         line.classList.remove("running");
         tiles.innerHTML = "";
+        cancelBtn.classList.add("hidden");
         if (j.status === "done") bar.style.width = "100%";
         setTimeout(() => barWrap.classList.add("hidden"), 1500);
         addJobLog(j);

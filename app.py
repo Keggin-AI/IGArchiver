@@ -117,14 +117,15 @@ def api_archive():
     amount = max(0, min(amount, 100000))
 
     if platform == "instagram":
-        def run(progress, activity):
+        def run(progress, activity, cancel):
             return ig_archiver.archive_user(identifier, amount, progress,
-                                            guest=guest, activity=activity)
+                                            guest=guest, activity=activity,
+                                            cancel=cancel)
         title = f"Archive Instagram @{identifier}" + (" (guest)" if guest else "")
     else:
-        def run(progress, activity):
+        def run(progress, activity, cancel):
             return fb_archiver.archive_page(identifier, amount, progress,
-                                            activity=activity)
+                                            activity=activity, cancel=cancel)
         title = f"Archive Facebook page {identifier}"
 
     jid = jobs_mgr.start(title, run)
@@ -141,11 +142,13 @@ def api_refresh():
         return jsonify({"error": "Source not found"}), 404
 
     if source["platform"] == "instagram":
-        def run(progress, activity):
-            return ig_archiver.refresh_user(source_id, progress, activity=activity)
+        def run(progress, activity, cancel):
+            return ig_archiver.refresh_user(source_id, progress, activity=activity,
+                                            cancel=cancel)
     else:
-        def run(progress, activity):
-            return fb_archiver.refresh_page(source_id, progress, activity=activity)
+        def run(progress, activity, cancel):
+            return fb_archiver.refresh_page(source_id, progress, activity=activity,
+                                            cancel=cancel)
     title = f"Refresh {source['name'] or source_id}"
     jid = jobs_mgr.start(title, run)
     return jsonify({"job_id": jid, "title": title})
@@ -157,6 +160,13 @@ def api_job(jid):
     if job is None:
         return jsonify({"error": "Job not found"}), 404
     return jsonify(job)
+
+
+@app.post("/api/jobs/<jid>/cancel")
+def api_job_cancel(jid):
+    if not jobs_mgr.cancel(jid):
+        return jsonify({"error": "Job not found or not running"}), 404
+    return jsonify({"ok": True})
 
 
 @app.get("/api/jobs")

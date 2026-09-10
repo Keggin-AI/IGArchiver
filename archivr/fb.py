@@ -29,7 +29,15 @@ from . import integrity
 
 ProgressFn = Callable[[float, str], None]
 ActivityFn = Callable[[str, Optional[str]], None]
+IsCancelledFn = Callable[[], bool]
 NOOP: ProgressFn = lambda pct, msg: None
+NO_CANCEL: IsCancelledFn = lambda: False
+
+
+def _check_cancel(cancel: Optional[IsCancelledFn]) -> None:
+    from .jobs import JobCancelled
+    if cancel and cancel():
+        raise JobCancelled()
 
 FB_WORKERS = 8
 
@@ -167,7 +175,8 @@ class FacebookArchiver:
     # ---------------- archiving ----------------
 
     def archive_page(self, page_id: str, amount: int, progress: ProgressFn = NOOP,
-                     activity: Optional[ActivityFn] = None) -> dict:
+                     activity: Optional[ActivityFn] = None,
+                     cancel: IsCancelledFn = NO_CANCEL) -> dict:
         token = self._token_for(page_id)
         if not token:
             raise FbError("No token available for this page \u2014 add a token in Settings.")
@@ -191,6 +200,7 @@ class FacebookArchiver:
         done = 0
 
         def work(p):
+            _check_cancel(cancel)
             pid = p.get("id", "?")
             if activity:
                 activity(pid, f"post {pid.split('_')[-1]}: media + comments")
@@ -225,7 +235,8 @@ class FacebookArchiver:
         return {"source_id": source_id, "posts": stats["archived"]}
 
     def refresh_page(self, source_id: str, progress: ProgressFn = NOOP,
-                     activity: Optional[ActivityFn] = None) -> dict:
+                     activity: Optional[ActivityFn] = None,
+                     cancel: IsCancelledFn = NO_CANCEL) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "facebook":
@@ -240,6 +251,7 @@ class FacebookArchiver:
         lock = threading.Lock()
 
         def work(p):
+            _check_cancel(cancel)
             pid = p.get("id", "?")
             if activity:
                 activity(pid, f"post {pid.split('_')[-1]}: refresh")
@@ -277,6 +289,7 @@ class FacebookArchiver:
         cdone = 0
 
         def cwork(ext_id):
+            _check_cancel(cancel)
             if activity:
                 activity(f"c{ext_id}", f"post {ext_id.split('_')[-1]}: comments")
             try:
