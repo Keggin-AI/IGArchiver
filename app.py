@@ -189,12 +189,24 @@ def api_posts():
         """SELECT p.id, p.source_id, p.permalink, p.media_type, p.caption,
                   p.taken_at, p.like_count, p.comment_count, p.share_count,
                   p.view_count, p.first_archived_at, p.last_refreshed,
-                  (SELECT local_path FROM media_files mf WHERE mf.post_id = p.id
-                    ORDER BY mf.position LIMIT 1) AS thumb_path,
+                  COALESCE(
+                    (SELECT mf.local_path FROM media_files mf WHERE mf.post_id = p.id
+                       AND mf.kind = 'image' ORDER BY mf.position LIMIT 1),
+                    (SELECT mf.poster_path FROM media_files mf WHERE mf.post_id = p.id
+                       AND mf.poster_path IS NOT NULL ORDER BY mf.position LIMIT 1),
+                    (SELECT mf.local_path FROM media_files mf WHERE mf.post_id = p.id
+                       ORDER BY mf.position LIMIT 1)
+                  ) AS thumb_path,
                   (SELECT kind FROM media_files mf2 WHERE mf2.post_id = p.id
                     ORDER BY mf2.position LIMIT 1) AS thumb_kind,
-                  (SELECT source_url FROM media_files mf3 WHERE mf3.post_id = p.id
-                    ORDER BY mf3.position LIMIT 1) AS thumb_url
+                  COALESCE(
+                    (SELECT mf3.source_url FROM media_files mf3 WHERE mf3.post_id = p.id
+                       AND mf3.kind = 'image' ORDER BY mf3.position LIMIT 1),
+                    (SELECT mf4.poster_url FROM media_files mf4 WHERE mf4.post_id = p.id
+                       AND mf4.poster_url IS NOT NULL ORDER BY mf4.position LIMIT 1),
+                    (SELECT mf5.source_url FROM media_files mf5 WHERE mf5.post_id = p.id
+                       ORDER BY mf5.position LIMIT 1)
+                  ) AS thumb_url
            FROM posts p WHERE p.source_id = ?
            ORDER BY p.taken_at DESC LIMIT ? OFFSET ?""",
         (source_id, limit, offset),

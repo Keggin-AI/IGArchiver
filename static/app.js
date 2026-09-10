@@ -353,11 +353,26 @@ function renderPosts(posts) {
     const src = mediaSrc(p.thumb_path);
     if (src) {
       thumb.src = src;
+      thumb.onerror = () => {
+        // local file missing/broken — fall back to the CDN URL, then hide
+        if (p.thumb_url && thumb.dataset.fellback !== "1") {
+          thumb.dataset.fellback = "1";
+          thumb.src = p.thumb_url;
+        } else {
+          thumb.style.visibility = "hidden";
+        }
+      };
     } else if (p.thumb_url) {
       thumb.src = p.thumb_url;
       thumb.onerror = () => { thumb.style.visibility = "hidden"; };
     } else {
       thumb.style.visibility = "hidden";
+    }
+    if (p.thumb_kind === "video") {
+      const badge = document.createElement("span");
+      badge.className = "vid-badge";
+      badge.textContent = "▶";
+      card.appendChild(badge);
     }
 
     const meta = document.createElement("div");
@@ -373,6 +388,7 @@ function renderPosts(posts) {
     meta.append(cap, counts);
 
     card.append(thumb, meta);
+    card.style.position = "relative";
     card.addEventListener("click", () => openPost(p.id));
     grid.appendChild(card);
   });
@@ -515,6 +531,9 @@ function renderModal(d) {
       const who = document.createElement("span");
       who.className = "who";
       who.textContent = c.author_name || c.author_username || "?";
+      if (c.author_username && c.author_url) {
+        who.title = "@" + c.author_username;
+      }
       const when = document.createElement("span");
       when.className = "when";
       when.textContent = fmtDate(c.created_at) + " · archived " + fmtDate(c.first_archived_at);
@@ -522,6 +541,24 @@ function renderModal(d) {
       txt.className = "txt";
       txt.textContent = c.text || "";
       div.append(who, when, txt);
+      // GIF / sticker / image comment attachments
+      if (c.media_kind && (c.media_path || c.media_url)) {
+        const msrc = mediaSrc(c.media_path) || c.media_url;
+        if (c.media_kind === "gif" || /\.(mp4|webm)(\?|$)/.test(msrc)) {
+          const gif = document.createElement("video");
+          gif.className = "comment-media";
+          gif.src = msrc;
+          gif.autoplay = true; gif.muted = true; gif.loop = true;
+          gif.playsInline = true;
+          div.appendChild(gif);
+        } else {
+          const img = document.createElement("img");
+          img.className = "comment-media";
+          img.src = msrc;
+          img.loading = "lazy";
+          div.appendChild(img);
+        }
+      }
       comments.appendChild(div);
       const kids = byParent.get(c.external_id) || [];
       kids.sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));

@@ -480,26 +480,46 @@ class FacebookArchiver:
         def ingest(comment: dict, parent: Optional[str]) -> None:
             nonlocal new_count
             frm = comment.get("from") or {}
+            now = _utcnow()
+            db.upsert_comment_author(
+                conn, "facebook", frm.get("id"), frm.get("id"), frm.get("name"),
+                (f"https://www.facebook.com/{frm.get('id')}"
+                 if frm.get("id") else None),
+                now)
+            attachment = comment.get("attachment") or {}
+            mkind = murl = None
+            if attachment.get("media"):
+                img = (attachment["media"].get("image") or {}).get("src")
+                if img:
+                    mkind = "sticker" if attachment.get("type") == "STICKER" else "image"
+                    murl = _s(img)
+            elif attachment.get("unshimmed_url"):
+                mkind, murl = "image", _s(attachment["unshimmed_url"])
             is_new = db.upsert_comment(conn, {
                 "id": f"fb:{comment['id']}",
                 "post_id": post_id,
                 "external_id": comment["id"],
                 "parent_external_id": parent,
+                "author_id": (f"fb:{frm.get('id')}" if frm.get("id") else None),
                 "author_name": frm.get("name"),
                 "author_username": frm.get("id"),
                 "author_url": (f"https://www.facebook.com/{frm.get('id')}"
                                if frm.get("id") else None),
                 "text": comment.get("message") or "",
+                "media_kind": mkind,
+                "media_url": murl,
+                "media_path": None,
+                "media_sha256": None,
                 "created_at": _iso(comment.get("created_time")),
-                "first_archived_at": _utcnow(),
-                "last_refreshed": _utcnow(),
+                "first_archived_at": now,
+                "last_refreshed": now,
             })
             if is_new:
                 new_count += 1
 
         # top-level comments
         url = f"{GRAPH}/{API_VERSION}/{post_external_id}/comments"
-        params = {"fields": "id,message,created_time,from{id,name},comment_count",
+        params = {"fields": "id,message,created_time,from{id,name},comment_count,attachment{type,media,image,unshimmed_url}",
                   "limit": 100, "access_token": token}
         pages = 0
         while url and pages < max_pages:
@@ -524,7 +544,7 @@ class FacebookArchiver:
 
     def _ingest_replies(self, comment_id: str, token: str, ingest) -> None:
         url = f"{GRAPH}/{API_VERSION}/{comment_id}/comments"
-        params = {"fields": "id,message,created_time,from{id,name}",
+        params = {"fields": "id,message,created_time,from{id,name},attachment{type,media,image,unshimmed_url}",
                   "limit": 100, "access_token": token}
         pages = 0
         while url and pages < 20:

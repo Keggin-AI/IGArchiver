@@ -13,12 +13,17 @@ import logging
 import os
 import sqlite3
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 log = logging.getLogger("igarchive")
 
 # How long a verified file is trusted before it's re-hashed (hours).
 RECHECK_HOURS = 24 * 7
+
+# Hashing is pure local I/O + CPU — far lighter than network calls, so this
+# can run with much higher concurrency than the network-bound downloads.
+HASH_WORKERS = 24
 
 VERIFY_SQL = """
 SELECT mf.id, mf.post_id, mf.local_path, mf.sha256, mf.verified_at
@@ -51,6 +56,22 @@ def _verified_recently(verified_at):
         return False
 
 
+def _check_file(data_dir: str, local_path: str, stored_hash: str):
+    """Returns (status, actual_hash) where status is 'ok' | 'missing' | 'corrupt'.
+    Pure function over the filesystem — safe to run in any thread."""
+    path = os.path.join(data_dir, local_path.replace("/", os.sep))
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return "missing", None
+        actual = _sha256(path)
+    except OSError as e:
+        log.warning("cannot read %s: %s", local_path, e)
+        return "missing", None
+    if stored_hash and actual != stored_hash:
+        return "corrupt", actual
+    return "ok", actual
+
+
 def verify_source(conn: sqlite3.Connection, data_dir: str, source_id: str,
                   progress=None, total_steps: float = 0.0, base: float = 0.0):
     """Re-hash every local media file of a source. Returns
@@ -64,37 +85,46 @@ def verify_source(conn: sqlite3.Connection, data_dir: str, source_id: str,
 
     _ensure_verified_at_column(conn)
 
-    for i, r in enumerate(rows):
-        if progress and total_steps > 0:
-            progress(base + total_steps * (i + 1) / len(rows),
-                     f"Verifying media {i + 1}/{len(rows)}")
-        if _verified_recently(r["verified_at"]):
+    # Split into already-verified vs needs-hashing, then hash the pending
+    # set in parallel (local disk work — much higher concurrency than network).
+    pending = [r for r in rows if not _verified_recently(r["verified_at"])]
+    ok = len(rows) - len(pending)
+    if not pending:
+        return ok, 0
+
+    if progress and total_steps > 0:
+        progress(base, f"Re-hashing {len(pending)} file(s)…")
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=HASH_WORKERS) as pool:
+        futures = {pool.submit(_check_file, data_dir, r["local_path"], r["sha256"]): r
+                   for r in pending}
+        for i, fut in enumerate(as_completed(futures)):
+            r = futures[fut]
+            results[r["id"]] = fut.result()
+            if progress and total_steps > 0:
+                progress(base + total_steps * (i + 1) / len(pending),
+                         f"Re-hashing {i + 1}/{len(pending)} file(s)…")
+
+    for r in pending:
+        status, _ = results.get(r["id"], ("missing", None))
+        if status == "ok":
+            conn.execute(
+                "UPDATE media_files SET verified_at = ? WHERE id = ?",
+                (_utcnow(), r["id"]),
+            )
             ok += 1
-            continue
-        path = os.path.join(data_dir, r["local_path"].replace("/", os.sep))
-        try:
-            if os.path.exists(path) and os.path.getsize(path) > 0:
-                actual = _sha256(path)
-                if actual == (r["sha256"] or ""):
-                    conn.execute(
-                        "UPDATE media_files SET verified_at = ? WHERE id = ?",
-                        (_utcnow(), r["id"]),
-                    )
-                    ok += 1
-                    continue
-                log.warning("hash mismatch for %s (stored %s, actual %s) — will re-download",
-                            r["local_path"], (r["sha256"] or "")[:12], actual[:12])
+        else:
+            if status == "corrupt":
+                log.warning("hash mismatch for %s — will re-download", r["local_path"])
             else:
                 log.warning("missing/empty media file %s — will re-download", r["local_path"])
-        except OSError as e:
-            log.warning("cannot read %s: %s — will re-download", r["local_path"], e)
-
-        conn.execute(
-            "UPDATE media_files SET local_path = NULL, sha256 = NULL, "
-            "size_bytes = NULL, verified_at = NULL WHERE id = ?",
-            (r["id"],),
-        )
-        repaired += 1
+            conn.execute(
+                "UPDATE media_files SET local_path = NULL, sha256 = NULL, "
+                "size_bytes = NULL, verified_at = NULL WHERE id = ?",
+                (r["id"],),
+            )
+            repaired += 1
 
     conn.commit()
     return ok, repaired

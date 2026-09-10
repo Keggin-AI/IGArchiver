@@ -11,8 +11,11 @@ the original archive are picked up.
 
 import hashlib
 import json
+import logging
 import os
 import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
@@ -22,6 +25,14 @@ from instagrapi.exceptions import LoginRequired
 
 from . import db
 from . import integrity
+
+log = logging.getLogger("igarchive")
+
+# Concurrency: instagrapi clients are NOT thread-safe (shared request state),
+# so each worker thread gets its own client bound to the same saved session.
+# 10-15 posts in flight is aggressive but tolerated for read-only endpoints.
+MAX_WORKERS = 12
+_tls = threading.local()
 
 ProgressFn = Callable[[float, str], None]
 NOOP: ProgressFn = lambda pct, msg: None
@@ -39,9 +50,18 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _iso(dt: Optional[datetime]) -> Optional[str]:
+def _iso(dt) -> Optional[str]:
+    """Normalize datetimes, epoch seconds, or ISO strings to ISO UTC.
+    The private API returns created_at as an int epoch, not a datetime."""
     if dt is None:
         return None
+    if isinstance(dt, (int, float)):
+        dt = datetime.fromtimestamp(dt, tz=timezone.utc)
+    elif isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return dt
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
@@ -87,12 +107,30 @@ class InstagramArchiver:
         os.makedirs(self.media_dir, exist_ok=True)
 
         self.client = Client()
-        self.client.delay_range = [1, 3]  # be polite to instagram's rate limiter
+        self.client.delay_range = [0.3, 1.0]  # light delay; parallelism handled per-thread
         if os.path.exists(self.session_path):
             try:
                 self.client.load_settings(self.session_path)
             except Exception:  # corrupted/legacy session file -> ignore, re-login
                 pass
+
+    # ---------------- per-thread clients ----------------
+
+    def _thread_client(self) -> Client:
+        """A Client bound to this worker thread, loaded with the saved session.
+        instagrapi keeps per-request state on the client, so concurrent jobs
+        must not share one instance."""
+        cl = getattr(_tls, "client", None)
+        if cl is None:
+            cl = Client()
+            cl.delay_range = [0.3, 1.0]
+            if os.path.exists(self.session_path):
+                try:
+                    cl.load_settings(self.session_path)
+                except Exception:
+                    pass
+            _tls.client = cl
+        return cl
 
     # ---------------- session ----------------
 
@@ -195,18 +233,9 @@ class InstagramArchiver:
             progress(100, f"No posts found for @{username}")
             return {"source_id": source_id, "posts": 0, "new_comments": 0}
 
-        new_posts = 0
-        skipped = 0
-        for i, m in enumerate(medias):
-            pct = 6 + 84.0 * (i + 1) / total
-            progress(pct, f"Archiving post {i + 1}/{total}")
-            try:
-                if self._archive_post(source_id, m, download=True):
-                    new_posts += 1
-            except Exception as e:
-                # one malformed/deleted post should not abort the whole archive
-                skipped += 1
-                progress(pct, f"Post {i + 1}/{total} failed ({str(e)[:80]}) \u2014 skipping")
+        stats = self._archive_posts_parallel(
+            source_id, medias, progress, base=6.0, span=84.0,
+            label=f"Archiving @{username}")
 
         conn = db.get_conn(self.data_dir)
         conn.execute(
@@ -214,9 +243,45 @@ class InstagramArchiver:
             (_utcnow(), source_id),
         )
         conn.commit()
+        skipped = stats["failed"]
         progress(100, f"Archived {total - skipped}/{total} posts for @{username}"
                  + (f" ({skipped} skipped)" if skipped else ""))
-        return {"source_id": source_id, "posts": total - skipped, "new_posts": new_posts}
+        return {"source_id": source_id, "posts": total - skipped,
+                "new_posts": stats["archived"], "new_comments": stats["new_comments"]}
+
+    def _archive_posts_parallel(self, source_id: str, medias: list,
+                                progress: ProgressFn, base: float, span: float,
+                                label: str) -> dict:
+        """Archive a batch of posts with a thread pool (MAX_WORKERS workers,
+        each with its own client). Returns {'archived', 'failed', 'new_comments'}."""
+        total = len(medias)
+        stats = {"archived": 0, "failed": 0, "new_comments": 0}
+        lock = threading.Lock()
+        done = 0
+
+        def work(m):
+            cl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            try:
+                return self._archive_post(source_id, m, download=True, client=cl)
+            except Exception as e:
+                log.warning("post %s failed: %s", _a(m, "pk"), e)
+                return {"error": str(e)}
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = {pool.submit(work, m): m for m in medias}
+            for fut in as_completed(futures):
+                res = fut.result()
+                with lock:
+                    done += 1
+                    if isinstance(res, dict) and res.get("error"):
+                        stats["failed"] += 1
+                    else:
+                        stats["archived"] += 1
+                        stats["new_comments"] += res.get("new_comments", 0)
+                    progress(base + span * done / total,
+                             f"{label}: {done}/{total} posts"
+                             + (f" \u2014 {stats['failed']} failed" if stats["failed"] else ""))
+        return stats
 
     def refresh_user(self, source_id: str, progress: ProgressFn = NOOP) -> dict:
         conn = db.get_conn(self.data_dir)
@@ -238,58 +303,167 @@ class InstagramArchiver:
             cl = self._guest_client()
         self._active = cl
 
-        progress(2, "Fetching newest posts\u2026")
-        try:
-            user_id = int(source["external_id"])
-            medias = cl.user_medias(user_id, 25)
-        except Exception as e:
-            raise IgError(f"Could not fetch latest posts: {e}") from e
-
-        for i, m in enumerate(medias):
-            progress(2 + 20.0 * (i + 1) / max(len(medias), 1),
-                     f"Refreshing post {i + 1}/{len(medias)}")
-            self._archive_post(source_id, m, download=True)
-
-        # Retroactive pass: every post already in the archive gets its comments
-        # (and counts) refreshed, so comments left after the original archive
-        # are picked up.
+        # All archived posts — refresh covers everything, not a fixed window.
         rows = conn.execute(
-            "SELECT external_id FROM posts WHERE source_id = ? ORDER BY taken_at DESC",
+            """SELECT external_id, like_count, comment_count
+               FROM posts WHERE source_id = ? ORDER BY taken_at DESC""",
             (source_id,),
         ).fetchall()
+        all_pks = [r["external_id"] for r in rows]
 
-        # Integrity pass first: re-hash local files (within their recheck
-        # window) and clear rows whose file is missing/corrupt, so the
-        # archive loop below re-downloads exactly those.
-        ok, repaired = integrity.verify_source(
+        # --- 1. Bulk integrity: re-hash local files at high concurrency ---
+        ok, repaired_files = integrity.verify_source(
             conn, self.data_dir, source_id,
-            progress=progress, base=22.0, total_steps=8.0)
-        if repaired:
-            progress(30, f"Integrity: {repaired} file(s) missing/corrupt \u2014 re-downloading")
+            progress=progress, base=2.0, total_steps=8.0)
 
-        # Re-download anything the integrity pass cleared (older posts aren't
-        # covered by the newest-posts loop above).
-        repaired_count = self._redownload_cleared(
-            source_id, progress, base=32.0, total=10.0)
+        # --- 2. Bulk count diff: live like/comment totals vs archived ones.
+        # One cheap media_info call per post; only posts whose counts changed
+        # (or whose media needs repair) get the full refresh treatment. ---
+        live_counts = self._bulk_live_counts(all_pks, progress, base=10.0, span=48.0)
+        stale = []
+        for r in rows:
+            pk = r["external_id"]
+            lc = live_counts.get(pk)
+            if lc is None:
+                continue  # media_info failed; fall through to full refresh below
+            if (lc["like_count"] != r["like_count"]
+                    or lc["comment_count"] != r["comment_count"]):
+                stale.append(pk)
+        # posts with cleared (corrupt/missing) media always need re-download
+        cleared = {r["post_id"].split(":", 1)[1] for r in conn.execute(
+            """SELECT DISTINCT mf.post_id FROM media_files mf
+               JOIN posts p ON p.id = mf.post_id
+               WHERE p.source_id = ? AND mf.local_path IS NULL""",
+            (source_id,),
+        ).fetchall()}
+        for pk in cleared:
+            if pk not in stale:
+                stale.append(pk)
+        # posts that had no live data at all (fetch failed) — refresh fully
+        for pk in all_pks:
+            if live_counts.get(pk) is None and pk not in stale:
+                stale.append(pk)
 
-        new_comments = 0
-        for i, row in enumerate(rows):
-            pk = row["external_id"]
-            progress(42 + 56.0 * (i + 1) / max(len(rows), 1),
-                     f"Refreshing comments on post {i + 1}/{len(rows)}")
-            new_comments += self._refresh_post_comments(source_id, pk)
+        progress(60, f"{len(stale)} of {len(all_pks)} posts changed since archive")
+
+        # --- 3. Full refresh of changed posts, in parallel ---
+        repaired_count = 0
+        if stale:
+            medias = []
+            def fetch_media(pk):
+                wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+                try:
+                    return wcl.media_info(int(pk))
+                except Exception as e:
+                    log.warning("media_info %s failed: %s", pk, e)
+                    return None
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                for m in pool.map(fetch_media, stale):
+                    if m is not None:
+                        medias.append(m)
+            stats = self._archive_posts_parallel(
+                source_id, medias, progress, base=60.0, span=25.0,
+                label="Refreshing changed")
+            repaired_count = stats["failed"]
+
+        # --- 4. Comment sweep for EVERY archived post (parallel) ---
+        new_comments = self._refresh_all_comments_parallel(
+            all_pks, progress, base=85.0, span=13.0)
 
         conn.execute(
             "UPDATE sources SET last_refreshed = ? WHERE id = ?",
             (_utcnow(), source_id),
         )
         conn.commit()
-        msg = f"Refresh complete \u2014 {new_comments} new comment(s) found"
-        if repaired_count:
-            msg += f" \u2014 {repaired_count} media file(s) re-downloaded"
+        msg = (f"Refresh complete \u2014 {new_comments} new comment(s), "
+               f"{len(stale)}/{len(all_pks)} posts updated")
+        if repaired_files:
+            msg += f" \u2014 {repaired_files} file(s) repaired"
         progress(100, msg)
-        return {"source_id": source_id, "posts": len(rows),
-                "new_comments": new_comments, "repaired_media": repaired_count}
+        return {"source_id": source_id, "posts": len(all_pks),
+                "new_comments": new_comments, "repaired_media": repaired_files}
+
+    def _bulk_live_counts(self, pks: list, progress: ProgressFn,
+                          base: float, span: float) -> dict:
+        """One cheap media_info call per post, in parallel; returns
+        {pk: {'like_count', 'comment_count'}} (missing entry = fetch failed)."""
+        out = {}
+        done = 0
+        total = len(pks)
+        lock = threading.Lock()
+
+        def work(pk):
+            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            try:
+                m = wcl.media_info(int(pk))
+                self._backfill_poster(pk, m)
+                return pk, {"like_count": _a(m, "like_count"),
+                            "comment_count": _a(m, "comment_count")}
+            except Exception as e:
+                log.warning("live counts %s failed: %s", pk, e)
+                return pk, None
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            for pk, counts in pool.map(work, pks):
+                if counts is not None:
+                    out[pk] = counts
+                with lock:
+                    done += 1
+                    progress(base + span * done / max(total, 1),
+                             f"Comparing counts {done}/{total}")
+        return out
+
+    def _backfill_poster(self, pk, m) -> None:
+        """Give video rows a poster image if they don't have one (older rows
+        from before poster support). Cheap: only touches posts missing it."""
+        conn = db.get_conn(self.data_dir)
+        if _a(m, "media_type") != VIDEO:
+            return
+        rows = conn.execute(
+            """SELECT id, poster_path FROM media_files
+               WHERE post_id = ? AND poster_path IS NULL""",
+            (f"ig:{pk}",),
+        ).fetchall()
+        if not rows:
+            return
+        poster_url = _s(_a(m, "thumbnail_url"))
+        if not poster_url:
+            return
+        dest = os.path.join(self.media_dir, _safe_dir(f"ig:{pk}"))
+        for r in rows:
+            try:
+                rel, _ = self._download_url(poster_url, dest, "poster")
+                conn.execute("UPDATE media_files SET poster_path = ?, poster_url = ? WHERE id = ?",
+                             (rel, poster_url, r["id"]))
+            except Exception as e:
+                log.warning("poster backfill %s failed: %s", pk, e)
+                break
+        conn.commit()
+
+    def _refresh_all_comments_parallel(self, pks: list, progress: ProgressFn,
+                                       base: float, span: float) -> int:
+        """Sweep comments for every archived post, in parallel."""
+        total = len(pks)
+        total_new = 0
+        lock = threading.Lock()
+        done = 0
+
+        def work(pk):
+            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            try:
+                return self._refresh_post_comments("ig:", pk, client=wcl)
+            except Exception as e:
+                log.warning("comment sweep %s failed: %s", pk, e)
+                return 0
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            for n in pool.map(work, pks):
+                total_new += n
+                with lock:
+                    done += 1
+                    progress(base + span * done / max(total, 1),
+                             f"Comment sweep {done}/{total} posts")
+        return total_new
 
     # ---------------- internals ----------------
 
@@ -329,9 +503,11 @@ class InstagramArchiver:
             "last_refreshed": _utcnow(),
         })
 
-    def _archive_post(self, source_id: str, m, download: bool) -> bool:
+    def _archive_post(self, source_id: str, m, download: bool,
+                      client: Optional[Client] = None) -> dict:
         conn = db.get_conn(self.data_dir)
         post_id = f"ig:{_a(m, 'pk')}"
+        new_comments = 0
 
         # tags: people tagged on the media + @mentions in the caption.
         # All attribute access goes through _a(): fields that don't exist in
@@ -393,22 +569,20 @@ class InstagramArchiver:
 
         if download and (not have_any or not have_all):
             try:
-                files = self._download_media(source_id, post_id, m)
+                files = self._download_media(source_id, post_id, m, client=client)
                 db.replace_media(conn, post_id, files)
             except Exception as e:
                 # media can't be downloaded (deleted/private/etc.) — keep the
                 # post metadata and its source URLs, just record no local file
-                import logging
-                logging.getLogger("igarchive").warning(
-                    "media download failed for %s: %s", post_id, e)
+                log.warning("media download failed for %s: %s", post_id, e)
                 db.replace_media(conn, post_id, self._urls_only(post_id, m))
 
-        self._refresh_post_comments(source_id, m.pk)
-        return True
+        new_comments = self._refresh_post_comments(source_id, m.pk, client=client)
+        return {"archived": True, "new_comments": new_comments}
 
-    def _cl(self) -> Client:
-        """The client for the current run (session or guest)."""
-        return getattr(self, "_active", None) or self.client
+    def _cl(self, client: Optional[Client] = None) -> Client:
+        """Client to use: explicit per-thread one, else the run's active one."""
+        return client or getattr(self, "_active", None) or self.client
 
     def _redownload_cleared(self, source_id: str, progress: ProgressFn,
                             base: float, total: float) -> int:
@@ -423,75 +597,149 @@ class InstagramArchiver:
         ).fetchall()
         cl = self._cl()
         fixed = 0
-        for i, r in enumerate(rows):
+        rows_list = list(rows)
+
+        def work(r):
             post_id = r["post_id"]
-            progress(base + total * (i + 1) / max(len(rows), 1),
-                     f"Re-downloading media {i + 1}/{len(rows)}")
+            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
                 pk = int(post_id.split(":", 1)[1])
-                m = cl.media_info(pk)
-                files = self._download_media(source_id, post_id, m)
-                db.replace_media(conn, post_id, files)
-                fixed += 1
+                m = wcl.media_info(pk)
+                files = self._download_media(source_id, post_id, m, client=wcl)
+                db.replace_media(self._conn(), post_id, files)
+                return True
             except Exception as e:
-                import logging
-                logging.getLogger("igarchive").warning(
-                    "re-download failed for %s: %s", post_id, e)
+                log.warning("re-download failed for %s: %s", post_id, e)
+                return False
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = [pool.submit(work, r) for r in rows_list]
+            for fut in as_completed(futures):
+                if fut.result():
+                    fixed += 1
+                done += 1
+                progress(base + total * done / max(len(rows_list), 1),
+                         f"Re-downloading media {done}/{len(rows_list)}")
         return fixed
 
-    def _refresh_post_comments(self, source_id: str, media_pk, max_pages: int = 150) -> int:
-        conn = db.get_conn(self.data_dir)
-        post_id = f"ig:{media_pk}"
-        new_count = 0
+    def _raw_comment_chunks(self, media_pk, client=None, max_pages: int = 150):
+        """Yield raw comment dicts from the private endpoint. We bypass
+        instagrapi's Comment model because it drops the GIF/sticker 'media'
+        payload we want to archive."""
+        cl = self._cl(client)
         next_min = None
         for _ in range(max_pages):
             try:
-                # instagrapi 2.4+: (comments, next_min_id) — pages newest-first
-                batch, next_min = self._cl().media_comments_chunk(
-                    str(media_pk), 100, next_min
-                )
+                params = {"min_id": next_min} if next_min else None
+                result = cl.private_request(
+                    f"media/{cl.media_id(str(media_pk))}/comments/", params)
             except Exception:
                 break
+            yield result.get("comments") or []
+            next_min = result.get("next_min_id")
+            if not (result.get("has_more_headload_comments") and next_min):
+                break
+
+    @staticmethod
+    def _comment_media(c: dict):
+        """Extract (kind, url) from a raw comment's media payload, if any.
+        GIF comments carry a 'media' object with video/mp4 variants; sticker
+        and image comments carry image candidates."""
+        media = c.get("media")
+        if not isinstance(media, dict):
+            return None, None
+        # GIF comments: video variants render best
+        if (media.get("video_versions") or []):
+            v = media["video_versions"][0] or {}
+            if v.get("url"):
+                return "gif", _s(v.get("url"))
+        images = (media.get("image_versions2") or {}).get("candidates") or []
+        if images:
+            # prefer the smaller candidate (a full-res image is overkill)
+            best = images[-1] if len(images) > 1 else images[0]
+            if isinstance(best, dict) and best.get("url"):
+                kind = "sticker" if media.get("is_sticker") else "image"
+                return kind, _s(best.get("url"))
+        return None, None
+
+    def _refresh_post_comments(self, source_id: str, media_pk,
+                               client=None, max_pages: int = 150) -> int:
+        conn = db.get_conn(self.data_dir)
+        post_id = f"ig:{media_pk}"
+        new_count = 0
+        now = _utcnow()
+        for batch in self._raw_comment_chunks(media_pk, client, max_pages):
             for c in batch:
+                if not isinstance(c, dict) or not c.get("pk"):
+                    continue
                 parent = None
-                if getattr(c, "replied_to_comment_id", None):
-                    parent = str(c.replied_to_comment_id)
-                author = getattr(c, "user", None)
+                if c.get("replied_to_comment_id"):
+                    parent = str(c["replied_to_comment_id"])
+                author = c.get("user") or {}
+                username = author.get("username")
+                name = author.get("full_name") or username
+                # track the author's CURRENT handle (updates on rename)
+                db.upsert_comment_author(
+                    conn, "instagram", author.get("pk"), username, name,
+                    f"https://www.instagram.com/{username}/" if username else None,
+                    now)
+                kind, murl = self._comment_media(c)
+                mpath = msha = None
+                if kind and murl:
+                    try:
+                        mpath, msha = self._download_url(
+                            murl,
+                            os.path.join(self.media_dir, _safe_dir(post_id), "comments"),
+                            f"c{c['pk']}",
+                        )
+                    except Exception as e:
+                        log.warning("comment media %s failed: %s", c["pk"], e)
                 first = db.upsert_comment(conn, {
-                    "id": f"ig:{c.pk}",
+                    "id": f"ig:{c['pk']}",
                     "post_id": post_id,
-                    "external_id": str(c.pk),
+                    "external_id": str(c["pk"]),
                     "parent_external_id": parent,
-                    "author_name": (author.full_name or author.username) if author else None,
-                    "author_username": author.username if author else None,
-                    "author_url": (f"https://www.instagram.com/{author.username}/"
-                                   if author and author.username else None),
-                    "text": c.text or "",
-                    "created_at": _iso(c.created_at_utc),
-                    "first_archived_at": _utcnow(),
-                    "last_refreshed": _utcnow(),
+                    "author_id": f"ig:{author.get('pk')}" if author.get("pk") else None,
+                    "author_name": name,
+                    "author_username": username,
+                    "author_url": (f"https://www.instagram.com/{username}/"
+                                   if username else None),
+                    "text": c.get("text") or "",
+                    "media_kind": kind,
+                    "media_url": murl,
+                    "media_path": mpath,
+                    "media_sha256": msha,
+                    "created_at": _iso(c.get("created_at_utc")),
+                    "first_archived_at": now,
+                    "last_refreshed": now,
                 })
                 if first:
                     new_count += 1
             conn.commit()
-            if not next_min:
-                break
         return new_count
+
+    def _conn(self):
+        return db.get_conn(self.data_dir)
 
     # ---------------- downloads ----------------
 
-    def _download_media(self, source_id: str, post_id: str, m) -> list:
+    def _download_media(self, source_id: str, post_id: str, m,
+                        client: Optional[Client] = None) -> list:
         """Download every file of a post into data/media/<source>/<pk>/ and
         return rows for db.replace_media (position, kind, source_url, ...)."""
         dest = os.path.join(self.media_dir, _safe_dir(source_id), str(_a(m, "pk")))
         os.makedirs(dest, exist_ok=True)
         files = []
 
-        cl = self._cl()
+        cl = self._cl(client)
         media_type_raw = _a(m, "media_type")
+        thumb_url = _s(_a(m, "thumbnail_url"))
+        poster_url = None
+        poster_src = None
         if media_type_raw == IMAGE:
             paths = [cl.photo_download(_a(m, "pk"), folder=dest)]
-            urls = [_s(_a(m, "thumbnail_url"))]
+            urls = [thumb_url]
             kinds = ["image"]
         elif media_type_raw == VIDEO:
             pt = (_a(m, "product_type") or "").lower()
@@ -501,20 +749,45 @@ class InstagramArchiver:
                 paths = [cl.clip_download(_a(m, "pk"), folder=dest)]
             else:
                 paths = [cl.video_download(_a(m, "pk"), folder=dest)]
-            urls = [_s(_a(m, "video_url")) or _s(_a(m, "thumbnail_url"))]
+            urls = [_s(_a(m, "video_url")) or thumb_url]
             kinds = ["video"]
+            # save the CDN thumbnail as a local poster image
+            poster_url = thumb_url
+            if poster_url:
+                try:
+                    poster_src, _ = self._download_url(
+                        poster_url, dest, "poster")
+                except Exception:
+                    poster_src = None
         elif media_type_raw == ALBUM:
             paths = list(cl.album_download(_a(m, "pk"), folder=dest))
             resources = _a(m, "resources") or []
             urls = [_s(_a(r, "video_url")) or _s(_a(r, "thumbnail_url")) for r in resources]
             kinds = ["video" if _a(r, "video_url") else "image" for r in resources]
             if not urls:
-                urls = [_s(_a(m, "thumbnail_url"))] * len(paths)
+                urls = [thumb_url] * len(paths)
                 kinds = ["image"] * len(paths)
+            # download a poster for each video item in the album
+            posters = []
+            for i, k in enumerate(kinds):
+                if k == "video" and urls[i]:
+                    try:
+                        posters.append(self._download_url(urls[i], dest, f"poster{i + 1}")[0])
+                    except Exception:
+                        posters.append(None)
+                else:
+                    posters.append(None)
+            poster_paths = posters
         else:
             paths = [cl.photo_download(_a(m, "pk"), folder=dest)]
-            urls = [_s(_a(m, "thumbnail_url"))]
+            urls = [thumb_url]
             kinds = ["image"]
+
+        if media_type_raw != ALBUM:
+            poster_paths = [poster_src if kinds[i] == "video" else None
+                            for i in range(len(paths))]
+        poster_urls = [poster_url if kinds[i] == "video" else None
+                       for i in range(len(paths))]
 
         for i, path in enumerate(paths):
             path = str(path)
@@ -531,24 +804,30 @@ class InstagramArchiver:
                 "sha256": _sha256(final),
                 "size_bytes": os.path.getsize(final),
                 "archived_at": _utcnow(),
+                "poster_path": poster_paths[i] if i < len(poster_paths) else None,
+                "poster_url": poster_urls[i] if i < len(poster_urls) else None,
             })
         return files
 
     def _urls_only(self, post_id: str, m) -> list:
         """Rows with source URLs but no local file (used when a download fails)."""
         files = []
+        thumb_url = _s(_a(m, "thumbnail_url"))
         if _a(m, "media_type") == ALBUM:
             items = [(_s(_a(r, "video_url")) or _s(_a(r, "thumbnail_url")),
-                      "video" if _a(r, "video_url") else "image")
+                      "video" if _a(r, "video_url") else "image",
+                      _s(_a(r, "thumbnail_url")))
                      for r in (_a(m, "resources") or [])]
         else:
-            items = [(_s(_a(m, "video_url")) or _s(_a(m, "thumbnail_url")),
-                      "video" if _a(m, "media_type") == VIDEO else "image")]
-        for i, (url, kind) in enumerate(items):
+            items = [(_s(_a(m, "video_url")) or thumb_url,
+                      "video" if _a(m, "media_type") == VIDEO else "image",
+                      thumb_url if _a(m, "media_type") == VIDEO else None)]
+        for i, (url, kind, poster) in enumerate(items):
             files.append({
                 "position": i, "kind": kind, "source_url": url,
                 "local_path": None, "sha256": None, "size_bytes": None,
                 "archived_at": _utcnow(),
+                "poster_path": None, "poster_url": poster,
             })
         return files
 
