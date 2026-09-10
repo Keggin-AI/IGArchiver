@@ -13,9 +13,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import httpx
 
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
@@ -393,6 +396,8 @@ class InstagramArchiver:
         lock = threading.Lock()
 
         def work(pk):
+            # Counts stay on the authenticated session (cheap, low-risk calls);
+            # only bulk MEDIA downloads go through the unauthenticated embed path.
             wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
                 m = wcl.media_info(int(pk))
@@ -412,6 +417,55 @@ class InstagramArchiver:
                     progress(base + span * done / max(total, 1),
                              f"Comparing counts {done}/{total}")
         return out
+
+    # ---------------- unauthenticated embed source ----------------
+
+    _EMBED_RE = re.compile(r'"contextJSON"\s*:\s*"')
+
+    def embed_media_info(self, shortcode: str) -> Optional[dict]:
+        """Fetch post data via the PUBLIC embed page — no login, no session,
+        no association with any account. Works for public posts only.
+        Returns {video_url, display_url, like_count, comment_count, ...} or None."""
+        try:
+            r = httpx.get(
+                f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
+                         "Safari/537.36",
+                         "Accept-Language": "en-US,en;q=0.9",
+                         "Referer": "https://www.instagram.com/"},
+                timeout=30, follow_redirects=True)
+            if r.status_code != 200 or "contextJSON" not in r.text:
+                return None
+            m = self._EMBED_RE.search(r.text)
+            if not m:
+                return None
+            decoder = json.JSONDecoder()
+            obj_text, _ = decoder.raw_decode(r.text[m.end() - 1:])
+            data = obj_text if isinstance(obj_text, dict) else json.loads(obj_text)
+            gql = (data.get("gql_data") or {}).get("shortcode_media") or {}
+            if not gql:
+                return None
+            return {
+                "video_url": _s(gql.get("video_url")),
+                "display_url": _s(gql.get("display_url")),
+                "thumbnail_src": _s(gql.get("thumbnail_src")),
+                "like_count": ((gql.get("edge_liked_by") or {}).get("count")),
+                "comment_count": ((gql.get("edge_media_to_comment") or {}).get("count")),
+                "video_view_count": gql.get("video_view_count"),
+                "owner_username": (gql.get("owner") or {}).get("username"),
+                "is_video": bool(gql.get("is_video")),
+            }
+        except Exception as e:
+            log.warning("embed fetch %s failed: %s", shortcode, e)
+            return None
+
+    def _shortcode_of(self, post_id: str) -> Optional[str]:
+        conn = db.get_conn(self.data_dir)
+        row = conn.execute("SELECT permalink FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not row or not row["permalink"]:
+            return None
+        return row["permalink"].rstrip("/").split("/")[-1] or None
 
     def _backfill_poster(self, pk, m) -> None:
         """Give video rows a poster image if they don't have one (older rows
@@ -601,10 +655,17 @@ class InstagramArchiver:
 
         def work(r):
             post_id = r["post_id"]
+            pk = int(post_id.split(":", 1)[1])
             wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
-                pk = int(post_id.split(":", 1)[1])
-                m = wcl.media_info(pk)
+                try:
+                    m = wcl.media_info(pk)
+                except Exception:
+                    # session path failed (private flag / rate limit) — try the
+                    # unauthenticated embed endpoint before giving up
+                    m = self._embed_as_media(pk)
+                    if m is None:
+                        raise
                 files = self._download_media(source_id, post_id, m, client=wcl)
                 db.replace_media(self._conn(), post_id, files)
                 return True
@@ -622,6 +683,20 @@ class InstagramArchiver:
                 progress(base + total * done / max(len(rows_list), 1),
                          f"Re-downloading media {done}/{len(rows_list)}")
         return fixed
+
+    def _embed_as_media(self, pk):
+        """Build a minimal media-like object from embed data (for downloads)."""
+        from types import SimpleNamespace
+        shortcode = self._shortcode_of(f"ig:{pk}")
+        if not shortcode:
+            return None
+        emb = self.embed_media_info(shortcode)
+        if not emb:
+            return None
+        return SimpleNamespace(
+            pk=pk, media_type=VIDEO if emb.get("is_video") else IMAGE,
+            product_type="feed", thumbnail_url=emb.get("display_url"),
+            video_url=emb.get("video_url"), resources=[])
 
     def _raw_comment_chunks(self, media_pk, client=None, max_pages: int = 150):
         """Yield raw comment dicts from the private endpoint. We bypass
@@ -726,8 +801,16 @@ class InstagramArchiver:
 
     def _download_media(self, source_id: str, post_id: str, m,
                         client: Optional[Client] = None) -> list:
-        """Download every file of a post into data/media/<source>/<pk>/ and
-        return rows for db.replace_media (position, kind, source_url, ...)."""
+        """Download every file of a post into data/media/<source>/<pk>/.
+
+        URL RESOLUTION and BYTE DOWNLOAD are separated on purpose:
+        - URLs come from the cheap authenticated media_info call we already
+          make for count-diffing (it carries video_url/thumbnail_url),
+        - the BYTES are fetched with plain cookie-less HTTP GETs to Instagram's
+          public CDN, so bulk media traffic is never tied to the account.
+        Only when the media object carries no usable URLs do we fall back to
+        resolving via the public embed page, and lastly to instagrapi's
+        authenticated downloaders (private posts)."""
         dest = os.path.join(self.media_dir, _safe_dir(source_id), str(_a(m, "pk")))
         os.makedirs(dest, exist_ok=True)
         files = []
@@ -737,10 +820,83 @@ class InstagramArchiver:
         thumb_url = _s(_a(m, "thumbnail_url"))
         poster_url = None
         poster_src = None
+
+        # Build (url, kind, poster_url) items WITHOUT hitting authenticated
+        # download endpoints when direct URLs are available.
+        items = None
+        if media_type_raw == IMAGE and thumb_url:
+            items = [(thumb_url, "image", None)]
+        elif media_type_raw == VIDEO:
+            vurl = _s(_a(m, "video_url"))
+            if vurl:
+                items = [(vurl, "video", thumb_url)]
+        elif media_type_raw == ALBUM:
+            resources = _a(m, "resources") or []
+            if resources and all(_s(_a(r, "video_url")) or _s(_a(r, "thumbnail_url")) for r in resources):
+                items = [(_s(_a(r, "video_url")) or _s(_a(r, "thumbnail_url")),
+                          "video" if _a(r, "video_url") else "image",
+                          _s(_a(r, "thumbnail_url")) if _a(r, "video_url") else None)
+                         for r in resources]
+
+        if items is None:
+            # No direct URLs — resolve via the unauthenticated embed page
+            shortcode = self._shortcode_of(post_id)
+            emb = self.embed_media_info(shortcode) if shortcode else None
+            if emb:
+                if media_type_raw == ALBUM:
+                    # embed only exposes the cover; per-item URLs unavailable
+                    items = [(emb.get("display_url"), "image", None)]
+                elif media_type_raw == VIDEO and emb.get("video_url"):
+                    items = [(emb["video_url"], "video", emb.get("display_url"))]
+                elif emb.get("display_url"):
+                    items = [(emb["display_url"], "image", None)]
+
+        if items is not None:
+            # Unauthenticated path: plain GETs to the CDN
+            paths = []
+            urls = []
+            kinds = []
+            poster_paths = []
+            poster_urls = []
+            for i, (url, kind, purl) in enumerate(items):
+                paths.append(self._download_url(url, dest, f"item{i + 1}")[0])
+                urls.append(url)
+                kinds.append(kind)
+                if kind == "video" and purl:
+                    try:
+                        poster_paths.append(self._download_url(purl, dest, f"poster{i + 1}")[0])
+                        poster_urls.append(purl)
+                    except Exception:
+                        poster_paths.append(None)
+                        poster_urls.append(None)
+                else:
+                    poster_paths.append(None)
+                    poster_urls.append(None)
+            for i, rel in enumerate(paths):
+                rel = rel.replace("\\", "/")
+                full = os.path.join(self.data_dir, rel.replace("/", os.sep))
+                files.append({
+                    "position": i,
+                    "kind": kinds[i],
+                    "source_url": urls[i],
+                    "local_path": rel,
+                    "sha256": _sha256(full),
+                    "size_bytes": os.path.getsize(full),
+                    "archived_at": _utcnow(),
+                    "poster_path": poster_paths[i],
+                    "poster_url": poster_urls[i],
+                })
+            return files
+
+        # Last resort: authenticated instagrapi downloaders
+        poster_paths = []
+        poster_urls = []
         if media_type_raw == IMAGE:
             paths = [cl.photo_download(_a(m, "pk"), folder=dest)]
             urls = [thumb_url]
             kinds = ["image"]
+            poster_paths = [None]
+            poster_urls = [None]
         elif media_type_raw == VIDEO:
             pt = (_a(m, "product_type") or "").lower()
             if pt == "igtv":
@@ -751,14 +907,15 @@ class InstagramArchiver:
                 paths = [cl.video_download(_a(m, "pk"), folder=dest)]
             urls = [_s(_a(m, "video_url")) or thumb_url]
             kinds = ["video"]
-            # save the CDN thumbnail as a local poster image
             poster_url = thumb_url
+            poster_src = None
             if poster_url:
                 try:
-                    poster_src, _ = self._download_url(
-                        poster_url, dest, "poster")
+                    poster_src, _ = self._download_url(poster_url, dest, "poster")
                 except Exception:
                     poster_src = None
+            poster_paths = [poster_src]
+            poster_urls = [poster_url]
         elif media_type_raw == ALBUM:
             paths = list(cl.album_download(_a(m, "pk"), folder=dest))
             resources = _a(m, "resources") or []
@@ -767,21 +924,27 @@ class InstagramArchiver:
             if not urls:
                 urls = [thumb_url] * len(paths)
                 kinds = ["image"] * len(paths)
-            # download a poster for each video item in the album
             posters = []
+            purls = []
             for i, k in enumerate(kinds):
                 if k == "video" and urls[i]:
                     try:
                         posters.append(self._download_url(urls[i], dest, f"poster{i + 1}")[0])
+                        purls.append(urls[i])
                     except Exception:
                         posters.append(None)
+                        purls.append(None)
                 else:
                     posters.append(None)
+                    purls.append(None)
             poster_paths = posters
+            poster_urls = purls
         else:
             paths = [cl.photo_download(_a(m, "pk"), folder=dest)]
             urls = [thumb_url]
             kinds = ["image"]
+            poster_paths = [None]
+            poster_urls = [None]
 
         if media_type_raw != ALBUM:
             poster_paths = [poster_src if kinds[i] == "video" else None
@@ -847,19 +1010,33 @@ class InstagramArchiver:
         dest = os.path.join(folder, f"{stem}{ext}")
         url = _s(url)
         data = None
+        # CDN files are public: fetch WITHOUT any account cookies first, so
+        # bulk media traffic is never associated with the logged-in session.
         try:
-            resp = self._cl().private.get(url)
-            # instagrapi's private.get may return a Response OR raw bytes
-            # depending on version — handle both.
-            data = resp.content if hasattr(resp, "content") else resp
+            r = httpx.get(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                  "AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+                    "Referer": "https://www.instagram.com/",
+                },
+                timeout=60, follow_redirects=True)
+            r.raise_for_status()
+            data = r.content
         except Exception:
             pass
         if not data:
-            # fall back to a plain GET without instagram session cookies
-            import httpx
-            r = httpx.get(url, timeout=30, follow_redirects=True)
-            r.raise_for_status()
-            data = r.content
+            # last resort: through the session (some legacy profile-pic URLs
+            # reject cookie-less requests)
+            try:
+                resp = self._cl().private.get(url)
+                # instagrapi's private.get may return a Response OR raw bytes
+                # depending on version — handle both.
+                data = resp.content if hasattr(resp, "content") else resp
+            except Exception:
+                pass
+        if not data:
+            raise IgError(f"download failed (no usable response): {url[:80]}")
         with open(dest, "wb") as f:
             f.write(data)
         rel = os.path.relpath(dest, self.data_dir).replace("\\", "/")
