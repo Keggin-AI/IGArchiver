@@ -3,12 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IGARCHIVE</title>
+<title>olIGArchivist</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;700&display=swap">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header>
-  <div class="brand">IGARCHIVE</div>
+  <div class="brand">olIGArchivist</div>
   <div class="chips">
     <span id="chipIg" class="chip">Instagram: …</span>
     <span id="chipFb" class="chip">Facebook: …</span>
@@ -70,6 +73,16 @@
 
   <section id="posts" class="card hidden">
     <h2 id="postsTitle">Posts</h2>
+    <div class="post-controls">
+      <select id="tagFilter" title="Filter posts by tagged account">
+        <option value="">All tags</option>
+      </select>
+      <select id="sortOrder" title="Sort posts by date">
+        <option value="newest">Newest first</option>
+        <option value="oldest">Oldest first</option>
+      </select>
+      <span id="postCount" class="post-count"></span>
+    </div>
     <div id="postGrid" class="post-grid"></div>
     <div id="loadMoreWrap" class="center hidden"><button id="loadMore">Load more</button></div>
   </section>

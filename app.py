@@ -1,4 +1,4 @@
-"""IGARCHIVE — local web app for archiving Instagram profiles and Facebook pages.
+"""olIGArchivist — local web app for archiving Instagram profiles and Facebook pages.
 
 Run:
     .venv\\Scripts\\python app.py
@@ -179,6 +179,42 @@ def api_sources():
     return jsonify({"sources": [_row(r) for r in rows]})
 
 
+@app.get("/api/tags")
+def api_tags():
+    """Distinct tags (co-authors, mentions) across a source's posts, with post
+    counts — powers the dynamic filter dropdown. Tags are stored as a JSON
+    array per post, so this is computed from all rows each call (cheap at
+    local-archive scale)."""
+    source_id = request.args.get("source", "")
+    if not source_id:
+        return jsonify({"error": "source is required"}), 400
+    conn = db.get_conn(DATA_DIR)
+    counts: dict = {}
+    for (tags_json,) in conn.execute(
+            "SELECT tags FROM posts WHERE source_id = ?", (source_id,)):
+        try:
+            tags = json.loads(tags_json or "[]")
+        except Exception:
+            continue
+        seen = set()  # a post tagging the same account twice counts once
+        for t in tags:
+            u = (t or {}).get("username")
+            if not u:
+                continue
+            key = u.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key not in counts:
+                counts[key] = {"username": u, "name": t.get("name") or u,
+                               "type": t.get("type") or "tag", "count": 0}
+            counts[key]["count"] += 1
+            if not counts[key]["name"]:
+                counts[key]["name"] = u
+    out = sorted(counts.values(), key=lambda t: (-t["count"], t["username"].lower()))
+    return jsonify({"tags": out})
+
+
 @app.get("/api/posts")
 def api_posts():
     source_id = request.args.get("source", "")
@@ -187,6 +223,16 @@ def api_posts():
     conn = db.get_conn(DATA_DIR)
     offset = int(request.args.get("offset", 0))
     limit = min(int(request.args.get("limit", POSTS_PER_PAGE)), 200)
+    # sort: newest first (default) or oldest first
+    order = "ASC" if request.args.get("sort") == "oldest" else "DESC"
+    # tag filter: match posts whose tags JSON contains "username":"<tag>"
+    tag = (request.args.get("tag") or "").strip().lower()
+    tag_clause = ""
+    params: list = [source_id]
+    if tag:
+        # LIKE with the quoted key/value keeps it exact even inside longer names
+        tag_clause = "AND p.tags LIKE ?"
+        params.append(f'%"username": "{tag}"%')
     rows = conn.execute(
         """SELECT p.id, p.source_id, p.permalink, p.media_type, p.caption,
                   p.taken_at, p.like_count, p.comment_count, p.share_count,
@@ -209,14 +255,18 @@ def api_posts():
                     (SELECT mf5.source_url FROM media_files mf5 WHERE mf5.post_id = p.id
                        ORDER BY mf5.position LIMIT 1)
                   ) AS thumb_url
-           FROM posts p WHERE p.source_id = ?
-           ORDER BY p.taken_at DESC LIMIT ? OFFSET ?""",
-        (source_id, limit, offset),
+           FROM posts p WHERE p.source_id = ?""" + tag_clause + f"""
+           ORDER BY p.taken_at {order} LIMIT ? OFFSET ?""",
+        params + [limit, offset],
     ).fetchall()
+    count_params = params + []
+    total = conn.execute(
+        f"SELECT COUNT(*) AS n FROM posts p WHERE p.source_id = ? {tag_clause}",
+        count_params,
+    ).fetchone()["n"]
     return jsonify({
         "posts": [_row(r) for r in rows],
-        "total": conn.execute("SELECT COUNT(*) AS n FROM posts WHERE source_id = ?",
-                              (source_id,)).fetchone()["n"],
+        "total": total,
     })
 
 
@@ -277,5 +327,5 @@ def _row(r):
 if __name__ == "__main__":
     os.makedirs(DATA_DIR, exist_ok=True)
     db.get_conn(DATA_DIR)  # create schema up front
-    print("IGARCHIVE running at http://127.0.0.1:5000")
+    print("olIGArchivist running at http://127.0.0.1:5000")
     app.run(host="127.0.0.1", port=5000, threaded=True, debug=False)

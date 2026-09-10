@@ -1,4 +1,4 @@
-# IGARCHIVE
+# olIGArchivist
 
 Local web app that archives an **Instagram profile** or a **Facebook page** you
 have access to: media files, post dates, captions, like/share counts, tagged
