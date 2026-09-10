@@ -44,6 +44,12 @@ SESSION_FILENAME = "ig_session.json"
 
 IMAGE, VIDEO, ALBUM = 1, 2, 8
 
+# The private comments endpoint yields ~15 comments per page, so a post with
+# 5.8k comments needs ~400 pages. Cap high enough to cover those; the loop
+# also breaks whenever the server stops serving (has_more=false, empty page,
+# or a repeated cursor), so the cap is only a safety net.
+MAX_COMMENT_PAGES = 600
+
 
 class IgError(Exception):
     """User-facing error that can be shown directly in the web UI."""
@@ -724,12 +730,13 @@ class InstagramArchiver:
             product_type="feed", thumbnail_url=emb.get("display_url"),
             video_url=emb.get("video_url"), resources=[])
 
-    def _raw_comment_chunks(self, media_pk, client=None, max_pages: int = 150):
+    def _raw_comment_chunks(self, media_pk, client=None, max_pages: int = MAX_COMMENT_PAGES):
         """Yield raw comment dicts from the private endpoint. We bypass
         instagrapi's Comment model because it drops the GIF/sticker 'media'
         payload we want to archive."""
         cl = self._cl(client)
         next_min = None
+        last_cursor = None
         for _ in range(max_pages):
             try:
                 params = {"min_id": next_min} if next_min else None
@@ -737,10 +744,17 @@ class InstagramArchiver:
                     f"media/{cl.media_id(str(media_pk))}/comments/", params)
             except Exception:
                 break
-            yield result.get("comments") or []
+            batch = result.get("comments") or []
+            yield batch
             next_min = result.get("next_min_id")
-            if not (result.get("has_more_headload_comments") and next_min):
+            more = (result.get("has_more_headload_comments")
+                    or result.get("has_more_comments")) and bool(next_min)
+            # Guards against the server's quirks: an empty page, or a cursor
+            # identical to the previous one (some posts flip has_more without
+            # actually serving more comments).
+            if not more or not batch or next_min == last_cursor:
                 break
+            last_cursor = next_min
 
     @staticmethod
     def _comment_media(c: dict):
@@ -765,7 +779,7 @@ class InstagramArchiver:
         return None, None
 
     def _refresh_post_comments(self, source_id: str, media_pk,
-                               client=None, max_pages: int = 150) -> int:
+                               client=None, max_pages: int = MAX_COMMENT_PAGES) -> int:
         conn = db.get_conn(self.data_dir)
         post_id = f"ig:{media_pk}"
         new_count = 0
