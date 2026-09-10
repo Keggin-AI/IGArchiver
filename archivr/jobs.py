@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Optional
 
 ProgressFn = Callable[[float, str], None]
-JobFn = Callable[[ProgressFn], None]
+ActivityFn = Callable[[str, Optional[str]], None]
+JobFn = Callable[[ProgressFn, ActivityFn], None]
 
 
 def utcnow() -> str:
@@ -30,6 +31,7 @@ class JobManager:
             self._jobs[jid] = {
                 "id": jid, "title": title, "status": "running",
                 "progress": 0.0, "message": "Starting\u2026", "created": utcnow(),
+                "activity": {},  # worker name -> {"msg", "since"}
             }
 
         def run() -> None:
@@ -41,7 +43,20 @@ class JobManager:
                             j["progress"] = max(0.0, min(100.0, pct))
                             j["message"] = msg
 
-                fn(report)
+                def activity(worker: str, msg: Optional[str]) -> None:
+                    """Per-worker status line. msg=None marks the worker done
+                    (its tile disappears from the UI)."""
+                    with self._lock:
+                        j = self._jobs.get(jid)
+                        if not j:
+                            return
+                        act = j["activity"]
+                        if msg is None:
+                            act.pop(worker, None)
+                        else:
+                            act[worker] = {"msg": str(msg)[:120], "since": utcnow()}
+
+                fn(report, activity)
                 with self._lock:
                     j = self._jobs.get(jid)
                     if j:
@@ -60,12 +75,20 @@ class JobManager:
         threading.Thread(target=run, daemon=True, name=f"job-{jid}").start()
         return jid
 
+    @staticmethod
+    def _snapshot(j: dict) -> dict:
+        """A copy safe to hand to API threads: the nested activity dict must
+        be copied too, or it mutates under the reader."""
+        d = dict(j)
+        d["activity"] = {k: dict(v) for k, v in (j.get("activity") or {}).items()}
+        return d
+
     def get(self, jid: str) -> Optional[dict]:
         with self._lock:
             j = self._jobs.get(jid)
-            return dict(j) if j else None
+            return self._snapshot(j) if j else None
 
     def list(self, limit: int = 20) -> list:
         with self._lock:
             jobs = sorted(self._jobs.values(), key=lambda j: j["created"], reverse=True)
-            return [dict(j) for j in jobs[:limit]]
+            return [self._snapshot(j) for j in jobs[:limit]]

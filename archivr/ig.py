@@ -193,7 +193,7 @@ class InstagramArchiver:
     # ---------------- archiving ----------------
 
     def archive_user(self, username: str, amount: int, progress: ProgressFn = NOOP,
-                     guest: bool = False) -> dict:
+                     guest: bool = False, activity=None) -> dict:
         # Decide the client up front: a logged-in session when available,
         # otherwise guest mode (works for public pages only).
         if not guest and self.is_logged_in():
@@ -238,7 +238,7 @@ class InstagramArchiver:
 
         stats = self._archive_posts_parallel(
             source_id, medias, progress, base=6.0, span=84.0,
-            label=f"Archiving @{username}")
+            label=f"Archiving @{username}", activity=activity)
 
         conn = db.get_conn(self.data_dir)
         conn.execute(
@@ -254,20 +254,32 @@ class InstagramArchiver:
 
     def _archive_posts_parallel(self, source_id: str, medias: list,
                                 progress: ProgressFn, base: float, span: float,
-                                label: str) -> dict:
+                                label: str, activity=None) -> dict:
         """Archive a batch of posts with a thread pool (MAX_WORKERS workers,
-        each with its own client). Returns {'archived', 'failed', 'new_comments'}."""
+        each with its own client). Returns {'archived', 'failed', 'new_comments'}.
+        Each worker's current post is reported through `activity` so the UI
+        can show live per-post tiles instead of one opaque counter."""
         total = len(medias)
         stats = {"archived": 0, "failed": 0, "new_comments": 0}
         lock = threading.Lock()
         done = 0
 
         def work(m):
+            pk = str(_a(m, "pk"))
+            if activity:
+                activity(pk, f"post {pk}: media + comments")
             cl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
-                return self._archive_post(source_id, m, download=True, client=cl)
+                res = self._archive_post(source_id, m, download=True, client=cl)
+                if activity:
+                    activity(pk, None)
+                return res
             except Exception as e:
                 log.warning("post %s failed: %s", _a(m, "pk"), e)
+                if activity:
+                    activity(pk, f"post {pk}: FAILED — {str(e)[:60]}")
+                    # leave the failed tile up briefly via the message; next
+                    # progress tick clears it below
                 return {"error": str(e)}
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -284,9 +296,12 @@ class InstagramArchiver:
                     progress(base + span * done / total,
                              f"{label}: {done}/{total} posts"
                              + (f" \u2014 {stats['failed']} failed" if stats["failed"] else ""))
+            if activity:
+                activity("_all", None)  # clear any leftover (failed) tiles
         return stats
 
-    def refresh_user(self, source_id: str, progress: ProgressFn = NOOP) -> dict:
+    def refresh_user(self, source_id: str, progress: ProgressFn = NOOP,
+                     activity=None) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "instagram":
@@ -354,24 +369,29 @@ class InstagramArchiver:
         if stale:
             medias = []
             def fetch_media(pk):
+                if activity:
+                    activity(f"i{pk}", f"post {pk}: fetching info")
                 wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
                 try:
                     return wcl.media_info(int(pk))
                 except Exception as e:
                     log.warning("media_info %s failed: %s", pk, e)
                     return None
+                finally:
+                    if activity:
+                        activity(f"i{pk}", None)
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
                 for m in pool.map(fetch_media, stale):
                     if m is not None:
                         medias.append(m)
             stats = self._archive_posts_parallel(
                 source_id, medias, progress, base=60.0, span=25.0,
-                label="Refreshing changed")
+                label="Refreshing changed", activity=activity)
             repaired_count = stats["failed"]
 
         # --- 4. Comment sweep for EVERY archived post (parallel) ---
         new_comments = self._refresh_all_comments_parallel(
-            all_pks, progress, base=85.0, span=13.0)
+            all_pks, progress, base=85.0, span=13.0, activity=activity)
 
         conn.execute(
             "UPDATE sources SET last_refreshed = ? WHERE id = ?",
@@ -495,7 +515,8 @@ class InstagramArchiver:
         conn.commit()
 
     def _refresh_all_comments_parallel(self, pks: list, progress: ProgressFn,
-                                       base: float, span: float) -> int:
+                                       base: float, span: float,
+                                       activity=None) -> int:
         """Sweep comments for every archived post, in parallel."""
         total = len(pks)
         total_new = 0
@@ -503,12 +524,17 @@ class InstagramArchiver:
         done = 0
 
         def work(pk):
+            if activity:
+                activity(f"c{pk}", f"post {pk}: comments")
             wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
             try:
                 return self._refresh_post_comments("ig:", pk, client=wcl)
             except Exception as e:
                 log.warning("comment sweep %s failed: %s", pk, e)
                 return 0
+            finally:
+                if activity:
+                    activity(f"c{pk}", None)
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             for n in pool.map(work, pks):

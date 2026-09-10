@@ -180,22 +180,49 @@ $("#archiveForm").addEventListener("submit", async (e) => {
 function watchJob(jid) {
   if (state.pollTimer) clearInterval(state.pollTimer);
   const line = $("#jobLine");
+  const barWrap = $("#jobBarWrap");
+  const bar = $("#jobBar");
+  const tiles = $("#workerTiles");
   line.className = "status-line running";
+  barWrap.classList.remove("hidden");
+  bar.style.width = "0%";
   state.pollTimer = setInterval(async () => {
     try {
       const j = await api("/api/jobs/" + jid);
       line.textContent = `${Math.round(j.progress)}% — ${j.message}`;
+      bar.style.width = Math.round(j.progress) + "%";
+      // live per-post tiles: one per worker currently doing something
+      const act = j.activity || {};
+      const keys = Object.keys(act).sort();
+      // reuse existing tiles when possible to avoid flicker
+      for (const child of Array.from(tiles.children)) {
+        if (!keys.includes(child.dataset.w)) child.remove();
+      }
+      keys.forEach((w) => {
+        let tile = tiles.querySelector(`[data-w="${CSS.escape(w)}"]`);
+        if (!tile) {
+          tile = document.createElement("div");
+          tile.className = "worker-tile";
+          tile.dataset.w = w;
+          tile.innerHTML = '<span class="spin"></span><span class="wt-msg"></span>';
+          tiles.appendChild(tile);
+        }
+        tile.querySelector(".wt-msg").textContent = act[w].msg;
+      });
       if (j.status === "done" || j.status === "error") {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         line.classList.toggle("error", j.status === "error");
         line.classList.remove("running");
+        tiles.innerHTML = "";
+        if (j.status === "done") bar.style.width = "100%";
+        setTimeout(() => barWrap.classList.add("hidden"), 1500);
         addJobLog(j);
         loadSources();
         if (state.currentSource) loadPosts(state.currentSource, true);
       }
     } catch (e) { /* job may be gone after restart */ }
-  }, 1200);
+  }, 1000);
 }
 
 function addJobLog(j) {

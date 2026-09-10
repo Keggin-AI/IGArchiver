@@ -117,12 +117,14 @@ def api_archive():
     amount = max(0, min(amount, 100000))
 
     if platform == "instagram":
-        def run(progress):
-            return ig_archiver.archive_user(identifier, amount, progress, guest=guest)
+        def run(progress, activity):
+            return ig_archiver.archive_user(identifier, amount, progress,
+                                            guest=guest, activity=activity)
         title = f"Archive Instagram @{identifier}" + (" (guest)" if guest else "")
     else:
-        def run(progress):
-            return fb_archiver.archive_page(identifier, amount, progress)
+        def run(progress, activity):
+            return fb_archiver.archive_page(identifier, amount, progress,
+                                            activity=activity)
         title = f"Archive Facebook page {identifier}"
 
     jid = jobs_mgr.start(title, run)
@@ -139,11 +141,11 @@ def api_refresh():
         return jsonify({"error": "Source not found"}), 404
 
     if source["platform"] == "instagram":
-        def run(progress):
-            return ig_archiver.refresh_user(source_id, progress)
+        def run(progress, activity):
+            return ig_archiver.refresh_user(source_id, progress, activity=activity)
     else:
-        def run(progress):
-            return fb_archiver.refresh_page(source_id, progress)
+        def run(progress, activity):
+            return fb_archiver.refresh_page(source_id, progress, activity=activity)
     title = f"Refresh {source['name'] or source_id}"
     jid = jobs_mgr.start(title, run)
     return jsonify({"job_id": jid, "title": title})

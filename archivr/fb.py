@@ -16,6 +16,8 @@ get picked up.
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
@@ -26,7 +28,10 @@ from . import db
 from . import integrity
 
 ProgressFn = Callable[[float, str], None]
+ActivityFn = Callable[[str, Optional[str]], None]
 NOOP: ProgressFn = lambda pct, msg: None
+
+FB_WORKERS = 8
 
 TOKEN_FILENAME = "fb_token.json"
 GRAPH = "https://graph.facebook.com"
@@ -161,7 +166,8 @@ class FacebookArchiver:
 
     # ---------------- archiving ----------------
 
-    def archive_page(self, page_id: str, amount: int, progress: ProgressFn = NOOP) -> dict:
+    def archive_page(self, page_id: str, amount: int, progress: ProgressFn = NOOP,
+                     activity: Optional[ActivityFn] = None) -> dict:
         token = self._token_for(page_id)
         if not token:
             raise FbError("No token available for this page \u2014 add a token in Settings.")
@@ -179,19 +185,47 @@ class FacebookArchiver:
             progress(100, "No posts found for this page")
             return {"source_id": source_id, "posts": 0, "new_comments": 0}
 
-        for i, p in enumerate(posts):
-            progress(5 + 80.0 * (i + 1) / len(posts),
-                     f"Archiving post {i + 1}/{len(posts)}")
-            self._archive_post(source_id, p, token, download=True)
+        # parallel archive with per-post activity tiles
+        stats = {"archived": 0, "failed": 0}
+        lock = threading.Lock()
+        done = 0
+
+        def work(p):
+            pid = p.get("id", "?")
+            if activity:
+                activity(pid, f"post {pid.split('_')[-1]}: media + comments")
+            try:
+                self._archive_post(source_id, p, token, download=True)
+                return True
+            except Exception as e:
+                log.warning("fb post %s failed: %s", pid, e)
+                if activity:
+                    activity(pid, f"post {pid}: FAILED — {str(e)[:60]}")
+                return False
+
+        with ThreadPoolExecutor(max_workers=FB_WORKERS) as pool:
+            futures = [pool.submit(work, p) for p in posts]
+            for fut in as_completed(futures):
+                ok = fut.result()
+                with lock:
+                    done += 1
+                    stats["archived" if ok else "failed"] += 1
+                    progress(5 + 80.0 * done / len(posts),
+                             f"Archiving {done}/{len(posts)} posts"
+                             + (f" — {stats['failed']} failed" if stats["failed"] else ""))
+            if activity:
+                activity("_all", None)
 
         conn = db.get_conn(self.data_dir)
         conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
                      (_utcnow(), source_id))
         conn.commit()
-        progress(100, f"Archived {len(posts)} posts")
-        return {"source_id": source_id, "posts": len(posts)}
+        progress(100, f"Archived {stats['archived']}/{len(posts)} posts"
+                 + (f" ({stats['failed']} skipped)" if stats["failed"] else ""))
+        return {"source_id": source_id, "posts": stats["archived"]}
 
-    def refresh_page(self, source_id: str, progress: ProgressFn = NOOP) -> dict:
+    def refresh_page(self, source_id: str, progress: ProgressFn = NOOP,
+                     activity: Optional[ActivityFn] = None) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "facebook":
@@ -202,10 +236,25 @@ class FacebookArchiver:
             raise FbError("No token available for this page \u2014 add a token in Settings.")
 
         posts = self._get_posts(page_id, 25, token, progress)
-        for i, p in enumerate(posts):
-            progress(2 + 18.0 * (i + 1) / max(len(posts), 1),
-                     f"Refreshing post {i + 1}/{len(posts)}")
-            self._archive_post(source_id, p, token, download=True)
+        done = 0
+        lock = threading.Lock()
+
+        def work(p):
+            pid = p.get("id", "?")
+            if activity:
+                activity(pid, f"post {pid.split('_')[-1]}: refresh")
+            try:
+                self._archive_post(source_id, p, token, download=True)
+            finally:
+                if activity:
+                    activity(pid, None)
+
+        with ThreadPoolExecutor(max_workers=FB_WORKERS) as pool:
+            for _ in pool.map(work, posts):
+                with lock:
+                    done += 1
+                    progress(2 + 18.0 * done / max(len(posts), 1),
+                             f"Refreshing {done}/{len(posts)} recent posts")
 
         rows = conn.execute(
             "SELECT external_id FROM posts WHERE source_id = ? ORDER BY taken_at DESC",
@@ -225,10 +274,23 @@ class FacebookArchiver:
             source_id, token, progress, base=28.0, total=8.0)
 
         new_comments = 0
-        for i, row in enumerate(rows):
-            progress(36 + 62.0 * (i + 1) / max(len(rows), 1),
-                     f"Refreshing comments on post {i + 1}/{len(rows)}")
-            new_comments += self._refresh_post_comments(source_id, row["external_id"], token)
+        cdone = 0
+
+        def cwork(ext_id):
+            if activity:
+                activity(f"c{ext_id}", f"post {ext_id.split('_')[-1]}: comments")
+            try:
+                return self._refresh_post_comments(source_id, ext_id, token)
+            finally:
+                if activity:
+                    activity(f"c{ext_id}", None)
+
+        with ThreadPoolExecutor(max_workers=FB_WORKERS) as pool:
+            for n in pool.map(cwork, [r["external_id"] for r in rows]):
+                new_comments += n
+                cdone += 1
+                progress(36 + 62.0 * cdone / max(len(rows), 1),
+                         f"Refreshing comments {cdone}/{len(rows)} posts")
 
         conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
                      (_utcnow(), source_id))

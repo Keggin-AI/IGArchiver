@@ -96,6 +96,37 @@ button:disabled { opacity: .5; cursor: default; }
 #jobLine.running { color: var(--accent2); }
 #jobLine.error { color: var(--danger); }
 
+.job-bar {
+  margin-top: 8px; height: 8px; border-radius: 999px;
+  background: var(--panel2); border: 1px solid var(--border); overflow: hidden;
+}
+.job-bar > div {
+  height: 100%; width: 0%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  transition: width 0.6s ease;
+}
+
+.worker-tiles {
+  margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px;
+}
+.worker-tile {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--muted);
+  background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 6px; padding: 3px 8px;
+  max-width: 240px;
+}
+.worker-tile .wt-msg {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.worker-tile .spin {
+  width: 9px; height: 9px; flex: none;
+  border: 2px solid var(--border); border-top-color: var(--accent2);
+  border-radius: 50%;
+  animation: wtspin 0.8s linear infinite;
+}
+@keyframes wtspin { to { transform: rotate(360deg); } }
+
 #jobLog { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .job-row { font-size: 12px; color: var(--muted); background: var(--panel2); padding: 6px 10px; border-radius: 6px; }
 .job-row.done { color: var(--ok); }
