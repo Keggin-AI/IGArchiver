@@ -248,6 +248,12 @@ select.comment-sort:focus { outline: none; border-color: var(--accent); }
 
 .empty { color: var(--muted); text-align: center; padding: 30px 0; }
 
+.about {
+  max-width: 980px; margin: 10px auto 26px; padding: 0 22px;
+  font-size: 12px; line-height: 1.55; color: var(--muted); text-align: center;
+}
+.about b { color: var(--text); font-weight: 600; }
+
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
   background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
