@@ -62,6 +62,8 @@ const state = {
   sources: [],
   currentSource: null,
   postsOffset: 0,
+  tagFilter: "",
+  commentSort: "oldest",
   pollTimer: null,
 };
 
@@ -346,10 +348,35 @@ async function deleteSource(sourceId) {
 function openSource(sourceId) {
   state.currentSource = sourceId;
   state.postsOffset = 0;
+  state.tagFilter = "";
   const s = state.sources.find((x) => x.id === sourceId);
   $("#postsTitle").textContent = (s ? s.name + " — " : "") + "Posts";
+  $("#tagFilter").value = "";
+  $("#sortOrder").value = "newest";
   $("#posts").classList.remove("hidden");
+  loadTagFilter(sourceId);
   loadPosts(sourceId, true);
+}
+
+async function loadTagFilter(sourceId) {
+  const sel = $("#tagFilter");
+  try {
+    const d = await api("/api/tags?source=" + encodeURIComponent(sourceId));
+    const current = state.tagFilter || "";
+    sel.innerHTML = '<option value="">All tags</option>';
+    (d.tags || []).forEach((t) => {
+      const opt = document.createElement("option");
+      opt.value = t.username.toLowerCase();
+      opt.textContent = `${t.name || "@" + t.username} (${t.count})`;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    // the previously selected tag vanished (no posts carry it anymore)
+    if (sel.value !== current) {
+      sel.value = "";
+      state.tagFilter = "";
+    }
+  } catch (e) { /* tags are optional sugar; leave the dropdown as-is */ }
 }
 
 async function loadPosts(sourceId, reset) {
@@ -358,14 +385,26 @@ async function loadPosts(sourceId, reset) {
     $("#postGrid").innerHTML = "";
   }
   try {
-    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}`);
+    const tag = state.tagFilter ? "&tag=" + encodeURIComponent(state.tagFilter) : "";
+    const sort = "&sort=" + ($( "#sortOrder").value === "oldest" ? "oldest" : "newest");
+    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${sort}`);
     renderPosts(d.posts);
     state.postsOffset += d.posts.length;
     $("#loadMoreWrap").classList.toggle("hidden", state.postsOffset >= d.total);
+    $("#postCount").textContent = `${d.total} post${d.total === 1 ? "" : "s"}`
+      + (state.tagFilter ? " with this tag" : "");
   } catch (e) {
     toast(e.message, true);
   }
 }
+
+$("#tagFilter").addEventListener("change", () => {
+  state.tagFilter = $("#tagFilter").value;
+  if (state.currentSource) loadPosts(state.currentSource, true);
+});
+$("#sortOrder").addEventListener("change", () => {
+  if (state.currentSource) loadPosts(state.currentSource, true);
+});
 
 function renderPosts(posts) {
   const grid = $("#postGrid");
@@ -441,6 +480,10 @@ async function openPost(postId) {
 }
 
 function renderModal(d) {
+  renderModalContent(d);
+}
+
+function renderModalContent(d) {
   const p = d.post;
   const box = $("#modalContent");
   box.innerHTML = "";
@@ -552,7 +595,23 @@ function renderModal(d) {
   comments.className = "comments";
   const h3 = document.createElement("h3");
   h3.textContent = `Comments (${d.comments.length})`;
-  comments.appendChild(h3);
+  const csort = document.createElement("select");
+  csort.className = "comment-sort";
+  csort.title = "Sort comments by time posted";
+  csort.innerHTML = '<option value="oldest">Oldest first</option>'
+    + '<option value="newest">Newest first</option>';
+  csort.value = state.commentSort;
+  csort.addEventListener("change", () => {
+    state.commentSort = csort.value;
+    renderModalContent(d);   // re-render in place, keeps the modal open
+  });
+  const h3wrap = document.createElement("span");
+  h3wrap.className = "comments-head";
+  h3wrap.append(h3, csort);
+  comments.appendChild(h3wrap);
+  // comment sort: oldest-first (default) or newest-first, top-level + replies
+  const commentDir = state.commentSort === "newest" ? -1 : 1;
+  const byTime = (a, b) => commentDir * (new Date(a.created_at || 0) - new Date(b.created_at || 0));
   const byExternal = new Map();
   d.comments.forEach((c) => byExternal.set(c.external_id, c));
   const byParent = new Map();
@@ -562,8 +621,7 @@ function renderModal(d) {
     byParent.get(key).push(c);
   });
   const renderThread = (root) => {
-    const stack = [...(byParent.get("root") || [])].sort(
-      (a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
+    const stack = [...(byParent.get("root") || [])].sort(byTime);
     while (stack.length) {
       const c = stack.shift();
       const div = document.createElement("div");
@@ -609,7 +667,7 @@ function renderModal(d) {
       }
       comments.appendChild(div);
       const kids = byParent.get(c.external_id) || [];
-      kids.sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
+      kids.sort(byTime);
       stack.unshift(...kids);
     }
   };
