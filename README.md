@@ -1,0 +1,96 @@
+# IGARCHIVE
+
+Local web app that archives an **Instagram profile** or a **Facebook page** you
+have access to: media files, post dates, captions, like/share counts, tagged
+people, and every comment — and it **retroactively picks up new comments** on
+already-archived posts whenever you refresh.
+
+Everything is stored on your machine under `data/`:
+
+```
+data/
+  archive.db            SQLite index (posts, comments, media metadata, hashes)
+  media/                downloaded media, one folder per source and post
+  sessions/             Instagram session cookies + Facebook token
+```
+
+Every media file is recorded with its **source URL**, **SHA-256 content hash**,
+size, and archive timestamp. Posts carry their permalink, publish time, and
+when they were first archived / last refreshed.
+
+## Requirements
+
+* Python 3.9+
+* An Instagram account you can log into (session is saved; the password is
+  never stored)
+* For Facebook: a Graph API access token for the page(s) you administer —
+  see below
+
+## Setup & run
+
+```bat
+cd D:\Freebuff Projects\IGARCHIVE
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python app.py
+```
+
+Open <http://127.0.0.1:5000>.
+
+## Using it
+
+1. **Settings → Instagram login** — enter your credentials once. The session
+   is saved to `data/sessions/ig_session.json` and reused afterwards.
+2. **Settings → Facebook token** — paste a Graph API access token
+   (see below). If it's a user token with `pages_show_list`, all your managed
+   pages show up as pills.
+3. **Archive a page** — pick the platform, enter the Instagram username or
+   Facebook page id, choose how many posts (0 = everything), hit *Archive*.
+   Progress streams in the browser.
+4. **Refresh** — on any source re-fetches the newest posts *and* re-scans the
+   comments of every already-archived post, so comments that were left after
+   the original archive get added. Like/comment counts are updated too.
+   Media files are only downloaded once (failed downloads are retried).
+
+## Facebook token
+
+Facebook removed public page reading, so you need a token from
+[developers.facebook.com](https://developers.facebook.com):
+
+1. Create an app (type *Business*), add the **Facebook Login** product.
+2. Get a **User access token** with `pages_show_list` and `pages_read_engagement`
+   permissions (Graph API Explorer works for testing).
+3. Paste that token into Settings. The app lists your pages via `/me/accounts`
+   and remembers each page's own token, so you can archive any of them.
+
+A page-scoped access token (from Graph API Explorer → *Get Page Access Token*)
+also works for that single page.
+
+## Notes & limitations
+
+* Instagram no longer exposes public share counts — `share_count` is stored
+  as `NULL` for Instagram posts.
+* Facebook reaction *types* (love/haha/wow…) aren't in the post payload, so
+  only the total reaction count is stored.
+* Instagram comments are fetched newest-first in pages; the retroactive scan
+  upserts by comment id, so it is safe to run repeatedly.
+* Deleting a source in the UI removes it from the index only; the files under
+  `data/media/` are kept.
+* Be polite: archiving runs with delays between Instagram requests to avoid
+  tripping rate limits. A full re-comment-scan of a large account can take a
+  while — progress is shown per post.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/ig/login` | save an Instagram session |
+| POST | `/api/fb/token` | save a Facebook token |
+| GET | `/api/fb/pages` | pages reachable with the saved token |
+| POST | `/api/archive` | start an archive job |
+| POST | `/api/refresh` | start a refresh job (new posts + new comments) |
+| GET | `/api/jobs/<id>` | job progress |
+| GET | `/api/sources` | archived pages |
+| GET | `/api/posts?source=<id>` | post list |
+| GET | `/api/posts/<id>` | post detail (media, comments, tags) |
+| GET | `/media/<path>` | downloaded media |

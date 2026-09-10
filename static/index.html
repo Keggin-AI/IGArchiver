@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IGARCHIVE</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">IGARCHIVE</div>
+  <div class="chips">
+    <span id="chipIg" class="chip">Instagram: …</span>
+    <span id="chipFb" class="chip">Facebook: …</span>
+  </div>
+</header>
+
+<main>
+  <section id="settings" class="card">
+    <h2>Settings</h2>
+    <div class="settings-grid">
+      <div class="setting">
+        <h3>Instagram login</h3>
+        <p class="hint">Used once to save a session — your password is never stored.</p>
+        <form id="igLoginForm">
+          <input id="igUser" placeholder="username" autocomplete="username" required>
+          <input id="igPass" type="password" placeholder="password" autocomplete="current-password" required>
+          <button type="submit">Log in</button>
+        </form>
+        <div id="igStatus" class="status-line"></div>
+      </div>
+      <div class="setting">
+        <h3>Facebook token</h3>
+        <p class="hint">Graph API access token for the page(s) you administer.
+          A user token with <code>pages_show_list</code> unlocks all your pages.</p>
+        <form id="fbTokenForm">
+          <input id="fbToken" type="password" placeholder="EAAG… access token" required>
+          <button type="submit">Save token</button>
+        </form>
+        <div id="fbStatus" class="status-line"></div>
+        <div id="fbPages"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="archive" class="card">
+    <h2>Archive a page</h2>
+    <form id="archiveForm">
+      <select id="platform">
+        <option value="instagram">Instagram</option>
+        <option value="facebook">Facebook</option>
+      </select>
+      <input id="identifier" placeholder="username (instagram) or page id (facebook)" required>
+      <input id="amount" type="number" min="0" max="1000" value="0" title="0 = all posts">
+      <label class="check" title="Try without logging in — only works for public pages">
+        <input id="guestMode" type="checkbox"> Guest
+      </label>
+      <button type="submit">Archive</button>
+    </form>
+    <div id="jobLine" class="status-line"></div>
+    <div id="jobLog"></div>
+  </section>
+
+  <section id="sources" class="card">
+    <h2>Archived sources</h2>
+    <div id="sourceList" class="source-list"></div>
+  </section>
+
+  <section id="posts" class="card hidden">
+    <h2 id="postsTitle">Posts</h2>
+    <div id="postGrid" class="post-grid"></div>
+    <div id="loadMoreWrap" class="center hidden"><button id="loadMore">Load more</button></div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-body">
+    <button class="modal-close" data-close>&times;</button>
+    <div id="modalContent"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

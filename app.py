@@ -1,0 +1,267 @@
+"""IGARCHIVE — local web app for archiving Instagram profiles and Facebook pages.
+
+Run:
+    .venv\\Scripts\\python app.py
+then open http://127.0.0.1:5000 in a browser.
+
+Everything (database, media files, sessions) lives under ./data.
+"""
+
+import json
+import os
+
+from flask import Flask, abort, jsonify, request, send_from_directory
+
+from archivr import db, fb, ig, jobs
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+MEDIA_DIR = os.path.join(DATA_DIR, "media")
+
+app = Flask(__name__, static_folder=None)
+
+jobs_mgr = jobs.JobManager()
+ig_archiver = ig.InstagramArchiver(DATA_DIR)
+fb_archiver = fb.FacebookArchiver(DATA_DIR)
+
+POSTS_PER_PAGE = 60
+
+
+# ============================== UI ==============================
+
+@app.get("/")
+def index():
+    return send_from_directory(STATIC_DIR, "index.html")
+
+
+@app.get("/static/<path:filename>")
+def static_files(filename):
+    return send_from_directory(STATIC_DIR, filename)
+
+
+@app.get("/media/<path:filename>")
+def media_file(filename):
+    return send_from_directory(MEDIA_DIR, filename)
+
+
+# ============================== status ==============================
+
+@app.get("/api/status")
+def api_status():
+    ig_info = {
+        "logged_in": ig_archiver.is_logged_in(),
+        "username": ig_archiver.session_user(),
+    }
+    fb_info = {"configured": fb_archiver.is_configured()}
+    try:
+        fb_info["me"] = fb_archiver.session_info()
+    except Exception:
+        fb_info["me"] = None
+    return jsonify({"instagram": ig_info, "facebook": fb_info})
+
+
+# ============================== credentials ==============================
+
+@app.post("/api/ig/login")
+def api_ig_login():
+    body = request.get_json(silent=True) or {}
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 400
+    try:
+        user = ig_archiver.login(username, password)
+    except ig.IgError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "username": user})
+
+
+@app.post("/api/fb/token")
+def api_fb_token():
+    body = request.get_json(silent=True) or {}
+    token = body.get("token") or ""
+    try:
+        result = fb_archiver.set_token(token)
+    except fb.FbError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, **result})
+
+
+@app.get("/api/fb/pages")
+def api_fb_pages():
+    if not fb_archiver.is_configured():
+        return jsonify({"pages": []})
+    try:
+        pages = [{"id": p["id"], "name": p["name"],
+                  "category": p.get("category")} for p in fb_archiver.my_pages()]
+        return jsonify({"pages": pages})
+    except fb.FbError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+# ============================== jobs ==============================
+
+@app.post("/api/archive")
+def api_archive():
+    body = request.get_json(silent=True) or {}
+    platform = (body.get("platform") or "").lower()
+    identifier = (body.get("identifier") or "").strip()
+    amount = int(body.get("amount") or 0)
+    guest = bool(body.get("guest", False))
+
+    if platform not in ("instagram", "facebook"):
+        return jsonify({"error": "platform must be 'instagram' or 'facebook'"}), 400
+    if not identifier:
+        return jsonify({"error": "identifier is required"}), 400
+    amount = max(0, min(amount, 100000))
+
+    if platform == "instagram":
+        def run(progress):
+            return ig_archiver.archive_user(identifier, amount, progress, guest=guest)
+        title = f"Archive Instagram @{identifier}" + (" (guest)" if guest else "")
+    else:
+        def run(progress):
+            return fb_archiver.archive_page(identifier, amount, progress)
+        title = f"Archive Facebook page {identifier}"
+
+    jid = jobs_mgr.start(title, run)
+    return jsonify({"job_id": jid, "title": title})
+
+
+@app.post("/api/refresh")
+def api_refresh():
+    body = request.get_json(silent=True) or {}
+    source_id = (body.get("source_id") or "").strip()
+    conn = db.get_conn(DATA_DIR)
+    source = db.get_source(conn, source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+
+    if source["platform"] == "instagram":
+        def run(progress):
+            return ig_archiver.refresh_user(source_id, progress)
+    else:
+        def run(progress):
+            return fb_archiver.refresh_page(source_id, progress)
+    title = f"Refresh {source['name'] or source_id}"
+    jid = jobs_mgr.start(title, run)
+    return jsonify({"job_id": jid, "title": title})
+
+
+@app.get("/api/jobs/<jid>")
+def api_job(jid):
+    job = jobs_mgr.get(jid)
+    if job is None:
+        return jsonify({"error": "Job not found"}), 404
+    return jsonify(job)
+
+
+@app.get("/api/jobs")
+def api_jobs():
+    return jsonify({"jobs": jobs_mgr.list()})
+
+
+# ============================== archive data ==============================
+
+@app.get("/api/sources")
+def api_sources():
+    conn = db.get_conn(DATA_DIR)
+    rows = conn.execute(
+        """SELECT s.*,
+                  (SELECT COUNT(*) FROM posts p WHERE p.source_id = s.id) AS post_count,
+                  (SELECT COUNT(*) FROM comments c JOIN posts p ON p.id = c.post_id
+                    WHERE p.source_id = s.id) AS comment_count
+           FROM sources s ORDER BY s.created_at DESC"""
+    ).fetchall()
+    return jsonify({"sources": [_row(r) for r in rows]})
+
+
+@app.get("/api/posts")
+def api_posts():
+    source_id = request.args.get("source", "")
+    if not source_id:
+        return jsonify({"error": "source is required"}), 400
+    conn = db.get_conn(DATA_DIR)
+    offset = int(request.args.get("offset", 0))
+    limit = min(int(request.args.get("limit", POSTS_PER_PAGE)), 200)
+    rows = conn.execute(
+        """SELECT p.id, p.source_id, p.permalink, p.media_type, p.caption,
+                  p.taken_at, p.like_count, p.comment_count, p.share_count,
+                  p.view_count, p.first_archived_at, p.last_refreshed,
+                  (SELECT local_path FROM media_files mf WHERE mf.post_id = p.id
+                    ORDER BY mf.position LIMIT 1) AS thumb_path,
+                  (SELECT kind FROM media_files mf2 WHERE mf2.post_id = p.id
+                    ORDER BY mf2.position LIMIT 1) AS thumb_kind,
+                  (SELECT source_url FROM media_files mf3 WHERE mf3.post_id = p.id
+                    ORDER BY mf3.position LIMIT 1) AS thumb_url
+           FROM posts p WHERE p.source_id = ?
+           ORDER BY p.taken_at DESC LIMIT ? OFFSET ?""",
+        (source_id, limit, offset),
+    ).fetchall()
+    return jsonify({
+        "posts": [_row(r) for r in rows],
+        "total": conn.execute("SELECT COUNT(*) AS n FROM posts WHERE source_id = ?",
+                              (source_id,)).fetchone()["n"],
+    })
+
+
+@app.get("/api/posts/<post_id>")
+def api_post(post_id):
+    conn = db.get_conn(DATA_DIR)
+    row = conn.execute(
+        """SELECT p.*, s.name AS source_name, s.username AS source_username,
+                  s.platform AS source_platform
+           FROM posts p JOIN sources s ON s.id = p.source_id WHERE p.id = ?""",
+        (post_id,),
+    ).fetchone()
+    if row is None:
+        abort(404)
+    media = conn.execute(
+        "SELECT * FROM media_files WHERE post_id = ? ORDER BY position", (post_id,)
+    ).fetchall()
+    comments = conn.execute(
+        """SELECT * FROM comments WHERE post_id = ? ORDER BY
+           (parent_external_id IS NOT NULL), created_at ASC""",
+        (post_id,),
+    ).fetchall()
+    return jsonify({
+        "post": _row(row),
+        "media": [_row(m) for m in media],
+        "comments": [_row(c) for c in comments],
+    })
+
+
+@app.delete("/api/sources/<source_id>")
+def api_delete_source(source_id):
+    """Remove a source and its posts/comments from the database. Media files
+    on disk are kept (the archive folder is the durable copy)."""
+    conn = db.get_conn(DATA_DIR)
+    if db.get_source(conn, source_id) is None:
+        abort(404)
+    conn.execute("DELETE FROM comments WHERE post_id IN "
+                 "(SELECT id FROM posts WHERE source_id = ?)", (source_id,))
+    conn.execute("DELETE FROM media_files WHERE post_id IN "
+                 "(SELECT id FROM posts WHERE source_id = ?)", (source_id,))
+    conn.execute("DELETE FROM posts WHERE source_id = ?", (source_id,))
+    conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+def _row(r):
+    d = dict(r)
+    for k in ("meta", "tags", "reactions"):
+        if d.get(k):
+            try:
+                d[k] = json.loads(d[k])
+            except Exception:
+                pass
+    return d
+
+
+if __name__ == "__main__":
+    os.makedirs(DATA_DIR, exist_ok=True)
+    db.get_conn(DATA_DIR)  # create schema up front
+    print("IGARCHIVE running at http://127.0.0.1:5000")
+    app.run(host="127.0.0.1", port=5000, threaded=True, debug=False)

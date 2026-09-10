@@ -1,0 +1,546 @@
+"use strict";
+
+// ---------- helpers ----------
+const $ = (sel) => document.querySelector(sel);
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+let toastTimer = null;
+function toast(msg, isError = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.toggle("error", isError);
+  t.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), 4000);
+}
+
+function fmtDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleString(undefined, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit",
+  });
+}
+
+function fmtCount(n) {
+  if (n == null) return "—";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+
+function mediaSrc(path) {
+  return path ? "/media/" + encodeURI(path.replace(/\\/g, "/")) : null;
+}
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function shortHash(h) {
+  return h ? h.slice(0, 16) + "…" : null;
+}
+
+// ---------- state ----------
+const state = {
+  sources: [],
+  currentSource: null,
+  postsOffset: 0,
+  pollTimer: null,
+};
+
+// ---------- status ----------
+async function loadStatus() {
+  try {
+    const s = await api("/api/status");
+    const ig = s.instagram || {};
+    const fb = s.facebook || {};
+    const igChip = $("#chipIg");
+    const fbChip = $("#chipFb");
+    if (ig.logged_in) {
+      igChip.textContent = "Instagram: " + (ig.username || "session saved");
+      igChip.className = "chip ok";
+      $("#igStatus").textContent = "Logged in as @" + (ig.username || "");
+      $("#igStatus").className = "status-line ok";
+    } else {
+      igChip.textContent = "Instagram: not logged in";
+      igChip.className = "chip bad";
+    }
+    if (fb.configured) {
+      const me = fb.me;
+      fbChip.textContent = "Facebook: " + (me ? me.name : "token saved");
+      fbChip.className = "chip ok";
+      $("#fbStatus").textContent = me ? "Token OK — " + me.name : "Token saved";
+      $("#fbStatus").className = "status-line ok";
+      loadFbPages();
+    } else {
+      fbChip.textContent = "Facebook: no token";
+      fbChip.className = "chip bad";
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function loadFbPages() {
+  try {
+    const d = await api("/api/fb/pages");
+    const box = $("#fbPages");
+    box.innerHTML = "";
+    (d.pages || []).forEach((p) => {
+      const pill = document.createElement("span");
+      pill.className = "page-pill";
+      pill.textContent = p.name;
+      pill.title = "id: " + p.id;
+      box.appendChild(pill);
+    });
+  } catch (e) { /* ignore */ }
+}
+
+// ---------- settings forms ----------
+$("#igLoginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector("button");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/ig/login", {
+      method: "POST",
+      body: JSON.stringify({ username: $("#igUser").value, password: $("#igPass").value }),
+    });
+    $("#igPass").value = "";
+    toast("Logged in as @" + d.username);
+    loadStatus();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#fbTokenForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector("button");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/fb/token", {
+      method: "POST",
+      body: JSON.stringify({ token: $("#fbToken").value }),
+    });
+    $("#fbToken").value = "";
+    toast("Facebook token saved");
+    loadStatus();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------- archive + jobs ----------
+$("#archiveForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector("button");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/archive", {
+      method: "POST",
+      body: JSON.stringify({
+        platform: $("#platform").value,
+        identifier: $("#identifier").value,
+        amount: parseInt($("#amount").value || "0", 10),
+        guest: $("#guestMode").checked,
+      }),
+    });
+    $("#identifier").value = "";
+    toast("Job started: " + d.title);
+    watchJob(d.job_id);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function watchJob(jid) {
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  const line = $("#jobLine");
+  line.className = "status-line running";
+  state.pollTimer = setInterval(async () => {
+    try {
+      const j = await api("/api/jobs/" + jid);
+      line.textContent = `${Math.round(j.progress)}% — ${j.message}`;
+      if (j.status === "done" || j.status === "error") {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        line.classList.toggle("error", j.status === "error");
+        line.classList.remove("running");
+        addJobLog(j);
+        loadSources();
+        if (state.currentSource) loadPosts(state.currentSource, true);
+      }
+    } catch (e) { /* job may be gone after restart */ }
+  }, 1200);
+}
+
+function addJobLog(j) {
+  const log = $("#jobLog");
+  const row = document.createElement("div");
+  row.className = "job-row " + j.status;
+  row.textContent = `${j.title} — ${j.status === "done" ? "done" : j.message}`;
+  log.prepend(row);
+  while (log.children.length > 5) log.lastChild.remove();
+}
+
+// ---------- sources ----------
+async function loadSources() {
+  try {
+    const d = await api("/api/sources");
+    state.sources = d.sources;
+    renderSources();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderSources() {
+  const list = $("#sourceList");
+  list.innerHTML = "";
+  if (!state.sources.length) {
+    list.innerHTML = '<div class="empty">Nothing archived yet — pick a page above.</div>';
+    return;
+  }
+  state.sources.forEach((s) => {
+    const card = document.createElement("div");
+    card.className = "source";
+    card.dataset.id = s.id;
+
+    const avatar = document.createElement("img");
+    avatar.className = "avatar";
+    avatar.alt = "";
+    avatar.src = mediaSrc(s.profile_pic_path) ||
+      (s.platform === "instagram"
+        ? "https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&f=y"
+        : "https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&f=y");
+    avatar.onerror = () => { avatar.style.visibility = "hidden"; };
+
+    const info = document.createElement("div");
+    info.className = "info";
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = s.name || s.id;
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = (s.platform === "instagram" ? "@" + (s.username || "") : "page " + s.username)
+      + " · refreshed " + fmtDate(s.last_refreshed);
+    info.append(name, sub);
+
+    const stats = document.createElement("div");
+    stats.className = "stats";
+    stats.textContent = `${s.post_count} posts · ${s.comment_count} comments`;
+    stats.title = "Archived " + fmtDate(s.created_at);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const btnView = document.createElement("button");
+    btnView.className = "secondary";
+    btnView.textContent = "View";
+    btnView.addEventListener("click", (e) => { e.stopPropagation(); openSource(s.id); });
+
+    const btnRefresh = document.createElement("button");
+    btnRefresh.className = "secondary";
+    btnRefresh.textContent = "Refresh";
+    btnRefresh.title = "Fetch new posts + any new comments on old posts";
+    btnRefresh.addEventListener("click", (e) => {
+      e.stopPropagation();
+      refreshSource(s.id);
+    });
+
+    const btnDel = document.createElement("button");
+    btnDel.className = "danger";
+    btnDel.textContent = "×";
+    btnDel.title = "Remove from archive index (files stay on disk)";
+    btnDel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteSource(s.id);
+    });
+
+    actions.append(btnView, btnRefresh, btnDel);
+    card.append(avatar, info, stats, actions);
+    card.addEventListener("click", () => openSource(s.id));
+    list.appendChild(card);
+  });
+}
+
+async function refreshSource(sourceId) {
+  try {
+    const d = await api("/api/refresh", {
+      method: "POST",
+      body: JSON.stringify({ source_id: sourceId }),
+    });
+    toast("Refresh started");
+    watchJob(d.job_id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function deleteSource(sourceId) {
+  if (!confirm("Remove this source (and its posts/comments) from the archive index?\nMedia files on disk are kept.")) return;
+  try {
+    await api("/api/sources/" + encodeURIComponent(sourceId), { method: "DELETE" });
+    if (state.currentSource === sourceId) {
+      state.currentSource = null;
+      $("#posts").classList.add("hidden");
+    }
+    loadSources();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// ---------- posts ----------
+function openSource(sourceId) {
+  state.currentSource = sourceId;
+  state.postsOffset = 0;
+  const s = state.sources.find((x) => x.id === sourceId);
+  $("#postsTitle").textContent = (s ? s.name + " — " : "") + "Posts";
+  $("#posts").classList.remove("hidden");
+  loadPosts(sourceId, true);
+}
+
+async function loadPosts(sourceId, reset) {
+  if (reset) {
+    state.postsOffset = 0;
+    $("#postGrid").innerHTML = "";
+  }
+  try {
+    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}`);
+    renderPosts(d.posts);
+    state.postsOffset += d.posts.length;
+    $("#loadMoreWrap").classList.toggle("hidden", state.postsOffset >= d.total);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderPosts(posts) {
+  const grid = $("#postGrid");
+  if (!posts.length && state.postsOffset === 0) {
+    grid.innerHTML = '<div class="empty">No posts archived.</div>';
+    return;
+  }
+  posts.forEach((p) => {
+    const card = document.createElement("div");
+    card.className = "post-card";
+    card.dataset.id = p.id;
+
+    const thumb = document.createElement("img");
+    thumb.className = "thumb";
+    thumb.loading = "lazy";
+    const src = mediaSrc(p.thumb_path);
+    if (src) {
+      thumb.src = src;
+    } else if (p.thumb_url) {
+      thumb.src = p.thumb_url;
+      thumb.onerror = () => { thumb.style.visibility = "hidden"; };
+    } else {
+      thumb.style.visibility = "hidden";
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const cap = document.createElement("div");
+    cap.className = "cap";
+    cap.textContent = p.caption || "(no caption)";
+    const counts = document.createElement("div");
+    counts.className = "counts";
+    counts.innerHTML =
+      `❤ ${fmtCount(p.like_count)} · 💬 ${fmtCount(p.comment_count)} · ` +
+      `↗ ${fmtCount(p.share_count)} · ${esc(p.media_type || "")} · ${esc(fmtDate(p.taken_at))}`;
+    meta.append(cap, counts);
+
+    card.append(thumb, meta);
+    card.addEventListener("click", () => openPost(p.id));
+    grid.appendChild(card);
+  });
+}
+
+$("#loadMore").addEventListener("click", () => {
+  if (state.currentSource) loadPosts(state.currentSource, false);
+});
+
+// ---------- post detail ----------
+async function openPost(postId) {
+  try {
+    const d = await api("/api/posts/" + encodeURIComponent(postId));
+    renderModal(d);
+    $("#modal").classList.remove("hidden");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderModal(d) {
+  const p = d.post;
+  const box = $("#modalContent");
+  box.innerHTML = "";
+
+  const head = document.createElement("div");
+  head.className = "post-head";
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = p.source_name || p.source_id;
+  const when = document.createElement("span");
+  when.className = "when";
+  when.textContent = fmtDate(p.taken_at) + " · archived " + fmtDate(p.first_archived_at);
+  const link = document.createElement("a");
+  link.className = "permalink";
+  link.href = p.permalink || "#";
+  link.target = "_blank";
+  link.textContent = "source ↗";
+  head.append(who, when, link);
+
+  const strip = document.createElement("div");
+  strip.className = "media-strip";
+  d.media.forEach((m) => {
+    if (m.kind === "video") {
+      const v = document.createElement("video");
+      v.controls = true;
+      v.preload = "metadata";
+      const src = mediaSrc(m.local_path);
+      if (src) v.src = src;
+      else if (m.source_url) v.src = m.source_url;
+      strip.appendChild(v);
+    } else {
+      const img = document.createElement("img");
+      const src = mediaSrc(m.local_path);
+      if (src) img.src = src;
+      else if (m.source_url) img.src = m.source_url;
+      img.alt = "";
+      strip.appendChild(img);
+    }
+  });
+  if (!d.media.length) strip.classList.add("hidden");
+
+  const caption = document.createElement("div");
+  caption.className = "post-caption";
+  caption.textContent = p.caption || "";
+
+  const metaGrid = document.createElement("div");
+  metaGrid.className = "meta-grid";
+  const cells = [
+    ["Likes", fmtCount(p.like_count)],
+    ["Comments", fmtCount(p.comment_count)],
+    ["Shares", fmtCount(p.share_count)],
+    ["Views", fmtCount(p.view_count)],
+    ["Posted", fmtDate(p.taken_at)],
+    ["Archived", fmtDate(p.first_archived_at)],
+  ];
+  if (p.reactions && p.reactions.total != null) {
+    cells.push(["Reactions", fmtCount(p.reactions.total)]);
+  }
+  cells.forEach(([k, v]) => {
+    const c = document.createElement("div");
+    c.className = "meta-cell";
+    c.innerHTML = `<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`;
+    metaGrid.appendChild(c);
+  });
+
+  const tags = document.createElement("div");
+  tags.className = "tags";
+  (p.tags || []).forEach((t) => {
+    const pill = document.createElement("span");
+    pill.className = "tag-pill";
+    pill.textContent = (t.type === "mention" ? "@" : "") + (t.name || t.username || t.id || "");
+    if (t.username) pill.title = "@" + t.username;
+    tags.appendChild(pill);
+  });
+  if (!tags.children.length) tags.classList.add("hidden");
+
+  // media integrity: source URL + content hash per file
+  const integrity = document.createElement("details");
+  integrity.className = "integrity";
+  const sum = document.createElement("summary");
+  sum.textContent = "Source URLs & content hashes (" + d.media.length + " file(s))";
+  integrity.appendChild(sum);
+  d.media.forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "comment";
+    const line = document.createElement("div");
+    line.className = "txt";
+    const sha = m.sha256 ? shortHash(m.sha256) : "not downloaded";
+    line.textContent = `#${m.position + 1} [${m.kind}] sha256 ${sha}`;
+    const url = document.createElement("div");
+    url.className = "hash";
+    url.textContent = m.source_url || "(no source URL)";
+    if (m.local_path) url.textContent += " → " + m.local_path;
+    row.append(line, url);
+    integrity.appendChild(row);
+  });
+  integrity.open = false;
+
+  const comments = document.createElement("div");
+  comments.className = "comments";
+  const h3 = document.createElement("h3");
+  h3.textContent = `Comments (${d.comments.length})`;
+  comments.appendChild(h3);
+  const byExternal = new Map();
+  d.comments.forEach((c) => byExternal.set(c.external_id, c));
+  const byParent = new Map();
+  d.comments.forEach((c) => {
+    const key = c.parent_external_id || "root";
+    if (!byParent.has(key)) byParent.set(key, []);
+    byParent.get(key).push(c);
+  });
+  const renderThread = (root) => {
+    const stack = [...(byParent.get("root") || [])].sort(
+      (a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
+    while (stack.length) {
+      const c = stack.shift();
+      const div = document.createElement("div");
+      div.className = "comment" + (c.parent_external_id ? " reply" : "");
+      const who = document.createElement("span");
+      who.className = "who";
+      who.textContent = c.author_name || c.author_username || "?";
+      const when = document.createElement("span");
+      when.className = "when";
+      when.textContent = fmtDate(c.created_at) + " · archived " + fmtDate(c.first_archived_at);
+      const txt = document.createElement("div");
+      txt.className = "txt";
+      txt.textContent = c.text || "";
+      div.append(who, when, txt);
+      comments.appendChild(div);
+      const kids = byParent.get(c.external_id) || [];
+      kids.sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
+      stack.unshift(...kids);
+    }
+  };
+  renderThread();
+
+  box.append(head, strip, caption, metaGrid, tags, integrity, comments);
+}
+
+// ---------- modal close ----------
+document.querySelectorAll("[data-close]").forEach((el) => {
+  el.addEventListener("click", () => $("#modal").classList.add("hidden"));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("#modal").classList.add("hidden");
+});
+
+// ---------- boot ----------
+loadStatus();
+loadSources();
