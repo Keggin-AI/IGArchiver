@@ -832,22 +832,34 @@ class InstagramArchiver:
         return files
 
     def _download_url(self, url: str, folder: str, stem: str):
-        """Download an arbitrary URL (used for profile pictures). Returns
-        (relative_path, sha256) or raises."""
+        """Download an arbitrary URL (profile pics, comment media, posters).
+        Returns (relative_path, sha256) or raises."""
         os.makedirs(folder, exist_ok=True)
         ext = ".jpg"
-        for cand in (".jpg", ".png", ".webp", ".jpeg"):
-            if cand in (url or "").lower():
-                ext = cand
-                break
+        low = (url or "").lower()
+        if ".mp4" in low:
+            ext = ".mp4"
+        else:
+            for cand in (".png", ".webp", ".jpeg", ".jpg"):
+                if cand in low:
+                    ext = cand
+                    break
         dest = os.path.join(folder, f"{stem}{ext}")
         url = _s(url)
+        data = None
         try:
-            data = self._cl().private.get(url)
+            resp = self._cl().private.get(url)
+            # instagrapi's private.get may return a Response OR raw bytes
+            # depending on version — handle both.
+            data = resp.content if hasattr(resp, "content") else resp
         except Exception:
+            pass
+        if not data:
             # fall back to a plain GET without instagram session cookies
             import httpx
-            data = httpx.get(url, timeout=30, follow_redirects=True).content
+            r = httpx.get(url, timeout=30, follow_redirects=True)
+            r.raise_for_status()
+            data = r.content
         with open(dest, "wb") as f:
             f.write(data)
         rel = os.path.relpath(dest, self.data_dir).replace("\\", "/")

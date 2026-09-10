@@ -40,7 +40,11 @@ function fmtCount(n) {
 }
 
 function mediaSrc(path) {
-  return path ? "/media/" + encodeURI(path.replace(/\\/g, "/")) : null;
+  if (!path) return null;
+  // DB paths are stored relative to the data dir ("media/..."); the web
+  // route already serves from data/media, so strip the prefix.
+  const clean = path.replace(/\\/g, "/").replace(/^media\//, "");
+  return "/media/" + encodeURI(clean);
 }
 
 function esc(s) {
@@ -436,6 +440,8 @@ function renderModal(d) {
       const v = document.createElement("video");
       v.controls = true;
       v.preload = "metadata";
+      const poster = mediaSrc(m.poster_path);
+      if (poster) v.poster = poster;
       const src = mediaSrc(m.local_path);
       if (src) v.src = src;
       else if (m.source_url) v.src = m.source_url;
@@ -443,8 +449,15 @@ function renderModal(d) {
     } else {
       const img = document.createElement("img");
       const src = mediaSrc(m.local_path);
-      if (src) img.src = src;
-      else if (m.source_url) img.src = m.source_url;
+      if (src) {
+        img.src = src;
+        img.onerror = () => {
+          if (m.source_url && img.dataset.fellback !== "1") {
+            img.dataset.fellback = "1";
+            img.src = m.source_url;
+          }
+        };
+      } else if (m.source_url) img.src = m.source_url;
       img.alt = "";
       strip.appendChild(img);
     }
@@ -531,16 +544,24 @@ function renderModal(d) {
       const who = document.createElement("span");
       who.className = "who";
       who.textContent = c.author_name || c.author_username || "?";
-      if (c.author_username && c.author_url) {
-        who.title = "@" + c.author_username;
+      if (c.author_username) {
+        const handle = document.createElement("a");
+        handle.className = "handle";
+        handle.textContent = "@" + c.author_username;
+        handle.href = c.author_url || ("https://www.instagram.com/" + c.author_username + "/");
+        handle.target = "_blank";
+        div.append(who, handle);
+      } else {
+        div.appendChild(who);
       }
       const when = document.createElement("span");
       when.className = "when";
       when.textContent = fmtDate(c.created_at) + " · archived " + fmtDate(c.first_archived_at);
+      div.appendChild(when);
       const txt = document.createElement("div");
       txt.className = "txt";
       txt.textContent = c.text || "";
-      div.append(who, when, txt);
+      div.appendChild(txt);
       // GIF / sticker / image comment attachments
       if (c.media_kind && (c.media_path || c.media_url)) {
         const msrc = mediaSrc(c.media_path) || c.media_url;

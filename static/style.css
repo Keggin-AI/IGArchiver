@@ -183,7 +183,9 @@ button:disabled { opacity: .5; cursor: default; }
 .comments h3 { margin: 0 0 8px; }
 .comment { padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .comment.reply { margin-left: 26px; border-top-color: transparent; padding-top: 4px; }
-.comment .who { font-weight: 600; margin-right: 8px; }
+.comment .who { font-weight: 600; margin-right: 6px; }
+.comment .handle { color: var(--accent2); font-size: 12px; margin-right: 8px; text-decoration: none; }
+.comment .handle:hover { text-decoration: underline; }
 .comment .when { color: var(--muted); font-size: 11px; }
 .comment .txt { margin-top: 2px; white-space: pre-wrap; word-break: break-word; }
 .comment .hash { font-size: 11px; color: var(--muted); margin-top: 2px; }
