@@ -485,11 +485,22 @@ function updateSelectionUi() {
   btn.textContent = n ? `Refresh selected (${n})` : "Refresh selected";
 }
 
-$("#selToggle").addEventListener("change", () => {
-  state.selectionActive = !$("#selToggle").checked;
-  state.selectedPosts.clear();
-  document.querySelectorAll("#postGrid .sel").forEach((cb) => { cb.checked = false; });
+function applySelectAll() {
+  // Check (or uncheck) every rendered card to match the All toggle.
+  const want = $("#selToggle").checked;
+  document.querySelectorAll("#postGrid .post-card").forEach((card) => {
+    const cb = card.querySelector(".sel");
+    if (!cb) return;
+    cb.checked = want;
+    const id = card.dataset.id;
+    if (want) state.selectedPosts.add(id);
+    else state.selectedPosts.delete(id);
+  });
   updateSelectionUi();
+}
+
+$("#selToggle").addEventListener("change", () => {
+  applySelectAll();
 });
 
 $("#refreshSelected").addEventListener("click", async () => {
@@ -600,6 +611,8 @@ function renderPosts(posts) {
     card.addEventListener("click", () => openPost(p.id));
     grid.appendChild(card);
   });
+  // If select-all is active, newly loaded pages get checked too.
+  if ($("#selToggle").checked) applySelectAll();
 }
 
 $("#loadMore").addEventListener("click", () => {
