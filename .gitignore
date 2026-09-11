@@ -5,3 +5,4 @@ __pycache__/
 install.log
 server.log
 .freebuff/
+server.log.err

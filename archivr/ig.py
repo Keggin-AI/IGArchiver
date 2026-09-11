@@ -20,6 +20,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 
+try:  # Chrome-TLS impersonation for the guest (unauthenticated) web paths
+    from curl_cffi import requests as _creq
+except ImportError:  # graceful degradation: guest mode will be limited
+    _creq = None
+
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
@@ -65,6 +70,207 @@ IMAGE, VIDEO, ALBUM = 1, 2, 8
 # also breaks whenever the server stops serving (has_more=false, empty page,
 # or a repeated cursor), so the cap is only a safety net.
 MAX_COMMENT_PAGES = 600
+
+
+class WebGuest:
+    """Unauthenticated Instagram access via the public web, impersonating a
+    Chrome TLS fingerprint (curl_cffi). The private app API rejects all
+    anonymous clients (login_required), but these paths work exactly like an
+    incognito browser session:
+      - profile page HTML  -> user id, counts, profile pic, first ~12 shortcodes
+      - post page HTML     -> full media object (urls, counts, caption, tags)
+                              + first page of comments (incl. GIF payloads)
+      - web_profile_info   -> post list beyond the first 12 (rate-gated;
+                              retried with backoff; may fail on busy IPs)
+    Like any incognito visit, media BYTES come from Instagram's public CDN
+    with no cookies and no association with any account."""
+
+    UA_APP_ID = "936619743392459"
+
+    def __init__(self):
+        if _creq is None:
+            raise IgError("curl_cffi is not installed — guest mode unavailable")
+        self._s = _creq.Session(impersonate="chrome")
+        self._warmed = False
+
+    def _warm(self):
+        """Visit the homepage once to collect cookies like a real browser."""
+        if self._warmed:
+            return
+        self._s.get("https://www.instagram.com/",
+                    headers={"Sec-Fetch-Dest": "document",
+                             "Sec-Fetch-Mode": "navigate",
+                             "Sec-Fetch-Site": "none"}, timeout=30)
+        self._warmed = True
+
+    # ---------------- raw fetch + parse ----------------
+
+    def _get_html(self, url: str, referer: Optional[str] = None) -> str:
+        self._warm()
+        headers = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                   "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+                   "Sec-Fetch-Site": "same-origin" if referer else "none",
+                   "Upgrade-Insecure-Requests": "1"}
+        if referer:
+            headers["Referer"] = referer
+        r = self._s.get(url, headers=headers, timeout=30)
+        if r.status_code != 200:
+            raise IgError(f"Instagram returned HTTP {r.status_code} for {url}")
+        return r.text
+
+    @staticmethod
+    def _sjs_blobs(html: str) -> list:
+        """All data-sjs JSON payload blobs from the page."""
+        blobs = []
+        for m in re.finditer(r'<script type="application/json"[^>]*data-sjs[^>]*>', html):
+            start = m.end()
+            end = html.find("</script>", start)
+            if end > start:
+                blobs.append(html[start:end])
+        return blobs
+
+    @staticmethod
+    def _find_dicts(obj, marker: str, out: list, depth: int = 0):
+        if depth > 20:
+            return
+        if isinstance(obj, dict):
+            if marker in obj:
+                out.append(obj)
+            for v in obj.values():
+                WebGuest._find_dicts(v, marker, out, depth + 1)
+        elif isinstance(obj, list):
+            for v in obj:
+                WebGuest._find_dicts(v, marker, out, depth + 1)
+
+    # ---------------- profile ----------------
+
+    def profile(self, username: str) -> dict:
+        """Public profile data from the profile page HTML (no rate gate)."""
+        html = self._get_html(f"https://www.instagram.com/{username}/")
+        m = re.search(r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"', html)
+        followers = following = posts = None
+        if m:
+            mm = re.search(r'([\d,.]+)\s*Followers?,\s*([\d,.]+)\s*Following,\s*([\d,.]+)\s*Posts', m.group(1))
+            if mm:
+                def num(x):
+                    x = x.replace(",", "")
+                    if x.endswith("m"):
+                        return int(float(x[:-1]) * 1_000_000)
+                    if x.endswith("k"):
+                        return int(float(x[:-1]) * 1_000)
+                    return int(x)
+                followers, following, posts = num(mm.group(1)), num(mm.group(2)), num(mm.group(3))
+        uid = None
+        pm = re.search(r'"profilePage_([0-9]+)"', html)
+        if pm:
+            uid = pm.group(1)
+        if not uid:
+            raise IgError(f"Could not load profile @{username} (guest mode) — "
+                          "Instagram did not serve the page (private or blocked?)")
+        pic = None
+        pm2 = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+        if pm2:
+            pic = pm2.group(1).replace("&amp;", "&")
+        # first batch of post shortcodes embedded in the page (grid links are
+        # relative paths like /p/CODE/ and /reel/CODE/)
+        codes = []
+        seen = set()
+        for cm in re.finditer(r'/(?:p|reel)/([A-Za-z0-9_-]{5,20})', html):
+            c = cm.group(1)
+            if c not in seen:
+                seen.add(c)
+                codes.append(c)
+        return {"id": uid, "username": username, "followers": followers,
+                "following": following, "media_count": posts,
+                "profile_pic_url": pic, "shortcodes": codes}
+
+    def post(self, shortcode: str) -> Optional[dict]:
+        """Full media dict for a post from its public page: pk, code, caption,
+        taken_at, like/comment counts, media URLs, tagged users, and the
+        first page of comments (comments_connection, incl. giphy payloads).
+        Returns None for private/deleted/restricted posts."""
+        html = self._get_html(f"https://www.instagram.com/p/{shortcode}/")
+        i = html.find("image_versions2")
+        if i == -1:
+            return None
+        start = html.rfind("<script", 0, i)
+        blob = json.loads(html[html.find(">", start) + 1:html.find("</script>", i)])
+        holders = []
+        self._find_dicts(blob, "image_versions2", holders)
+        if not holders:
+            return None
+        m = holders[0]
+        # The top-level post node carries pk/code plus the embedded comment
+        # page (comments_connection) as a SIBLING of the media fields — find
+        # it by walking up from any dict that has both pk and the connection.
+        parent = m
+        tops = []
+
+        def _find_post_node(o, depth=0):
+            if depth > 20 or tops:
+                return
+            if isinstance(o, dict):
+                if "pk" in o and "comments_connection" in o:
+                    tops.append(o)
+                    return
+                for v in o.values():
+                    _find_post_node(v, depth + 1)
+            elif isinstance(o, list):
+                for v in o:
+                    _find_post_node(v, depth + 1)
+
+        _find_post_node(blob)
+        node = tops[0] if tops else m
+        # normalize: album children live in carousel_media
+        kids = m.get("carousel_media") or []
+        out = {
+            "pk": str(m.get("pk") or m.get("id", "").split("_")[0]),
+            "code": m.get("code") or shortcode,
+            "media_type": m.get("media_type"),
+            "product_type": m.get("product_type") or "",
+            "caption_text": ((m.get("caption") or {}).get("text") or ""),
+            "taken_at": m.get("taken_at"),
+            "like_count": m.get("like_count"),
+            "comment_count": m.get("comment_count"),
+            "play_count": m.get("play_count") or m.get("view_count"),
+            "image_url": (((m.get("image_versions2") or {}).get("candidates") or [{}])[0].get("url")),
+            "video_url": ((m.get("video_versions") or [{}])[0].get("url")),
+            "video_thumbnail": (((m.get("image_versions2") or {}).get("candidates") or [{}])[0].get("url")),
+            "carousel": [{
+                "image_url": (((k.get("image_versions2") or {}).get("candidates") or [{}])[0].get("url")),
+                "video_url": ((k.get("video_versions") or [{}])[0].get("url")),
+            } for k in kids],
+            "comments_page": [e.get("node") or {}
+                              for e in ((node.get("comments_connection") or {}).get("edges")) or []],
+        }
+        return out
+
+    def profile_posts(self, username: str) -> Optional[dict]:
+        """Post list beyond the first 12 via web_profile_info. Rate-gated by
+        Instagram; returns None when gated (caller falls back)."""
+        self._warm()
+        r = self._s.get("https://www.instagram.com/api/v1/users/web_profile_info/",
+                        params={"username": username},
+                        headers={"x-ig-app-id": self.UA_APP_ID, "accept": "*/*",
+                                 "x-requested-with": "XMLHttpRequest",
+                                 "referer": f"https://www.instagram.com/{username}/",
+                                 "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors",
+                                 "Sec-Fetch-Site": "same-origin"}, timeout=30)
+        if r.status_code != 200:
+            return None
+        try:
+            u = r.json()["data"]["user"]
+        except Exception:
+            return None
+        media = u.get("edge_owner_to_timeline_media") or {}
+        posts = []
+        for e in media.get("edges") or []:
+            n = e.get("node") or {}
+            code = n.get("shortcode")
+            if code:
+                posts.append({"code": code, "pk": str(n.get("id") or "").split("_")[0]})
+        return {"id": u.get("id"), "is_private": u.get("is_private"),
+                "posts": posts, "has_more": (media.get("page_info") or {}).get("has_next_page")}
 
 
 class IgError(Exception):
@@ -162,7 +368,10 @@ class InstagramArchiver:
     # ---------------- session ----------------
 
     def _guest_client(self) -> Client:
-        """An anonymous client for public pages (no session needed)."""
+        """An anonymous client for public pages (no session needed).
+        NOTE: the private app API now rejects anonymous clients outright
+        (login_required on every call), so real guest work happens in
+        WebGuest below; this client only exists for interface compat."""
         c = Client()
         c.delay_range = [1, 3]
         c.request_timeout = REQUEST_TIMEOUT
@@ -267,19 +476,18 @@ class InstagramArchiver:
     def archive_user(self, username: str, amount: int, progress: ProgressFn = NOOP,
                      guest: bool = False, activity=None,
                      cancel: IsCancelledFn = NO_CANCEL) -> dict:
-        # Decide the client up front: a logged-in session when available,
-        # otherwise guest mode (works for public pages only).
-        if not guest and self.is_logged_in():
-            self._active = self.client
-            if not guest:
-                try:
-                    self.client.account_info()
-                except LoginRequired as e:
-                    raise IgError(
-                        "Instagram session expired. Open Settings and log in again."
-                    ) from e
-        else:
-            self._active = self._guest_client()
+        # Guest mode: archive via the public web (no account association).
+        # Logged-out with no guest flag also uses it as a fallback.
+        if guest or not self.is_logged_in():
+            return self._archive_user_web(username, amount, progress,
+                                          activity=activity, cancel=cancel)
+        self._active = self.client
+        try:
+            self.client.account_info()
+        except LoginRequired as e:
+            raise IgError(
+                "Instagram session expired. Open Settings and log in again."
+            ) from e
         cl = self._active
 
         progress(2, f"Looking up @{username}\u2026")
@@ -287,13 +495,7 @@ class InstagramArchiver:
             user_id = cl.user_id_from_username(username)
             user = cl.user_info(user_id)
         except Exception as e:
-            msg = str(e)
-            if guest or not self.is_logged_in():
-                hint = (" (guest mode: only public pages can be archived "
-                        "without logging in)")
-            else:
-                hint = ""
-            raise IgError(f"Could not load profile @{username}: {msg}{hint}") from e
+            raise IgError(f"Could not load profile @{username}: {e}") from e
 
         source_id = f"ig:{str(user_id)}"
         self._save_source(source_id, user)
@@ -322,6 +524,140 @@ class InstagramArchiver:
         skipped = stats["failed"]
         progress(100, f"Archived {total - skipped}/{total} posts for @{username}"
                  + (f" ({skipped} skipped)" if skipped else ""))
+        return {"source_id": source_id, "posts": total - skipped,
+                "new_posts": stats["archived"], "new_comments": stats["new_comments"]}
+
+    # ---------------- guest (public web) archiving ----------------
+
+    def _guest(self) -> WebGuest:
+        g = getattr(self, "_webguest", None)
+        if g is None:
+            g = WebGuest()
+            self._webguest = g
+        return g
+
+    class _WebMedia:
+        """Duck-typed stand-in for instagrapi's Media model, built from a
+        public web post dict so _archive_post/_download_media work unchanged."""
+
+        def __init__(self, d: dict):
+            self._d = d
+            mt = d.get("media_type")
+            self.pk = int(d["pk"])
+            self.code = d.get("code")
+            self.media_type = {1: IMAGE, 2: VIDEO, 8: ALBUM}.get(mt, mt or IMAGE)
+            self.product_type = d.get("product_type") or ""
+            self.caption_text = d.get("caption_text") or ""
+            from datetime import datetime, timezone as _tz
+            ta = d.get("taken_at")
+            self.taken_at = (datetime.fromtimestamp(ta, tz=_tz.utc)
+                             if isinstance(ta, (int, float)) else ta)
+            self.like_count = d.get("like_count")
+            self.comment_count = d.get("comment_count")
+            self.view_count = d.get("play_count")
+            self.is_video = self.media_type == VIDEO
+            self.thumbnail_url = d.get("image_url")
+            self.video_url = d.get("video_url")
+            self.usertags = []
+            self.mentions = []
+            self.resources = []
+            for i, k in enumerate(d.get("carousel") or []):
+                from types import SimpleNamespace
+                self.resources.append(SimpleNamespace(
+                    video_url=k.get("video_url"),
+                    thumbnail_url=k.get("image_url")))
+
+    def _archive_user_web(self, username: str, amount: int,
+                          progress: ProgressFn, activity=None,
+                          cancel: IsCancelledFn = NO_CANCEL) -> dict:
+        """Archive a public page without any login. Posts come from the
+        profile page HTML (first ~12) plus web_profile_info pagination when
+        Instagram isn't rate-gating it. amount=0 means all posts."""
+        g = self._guest()
+        progress(2, f"Looking up @{username} (guest/web)\u2026")
+        prof = g.profile(username)
+        uid = prof["id"]
+        source_id = f"ig:{uid}"
+
+        # source row (skip profile pic download failure safely)
+        from types import SimpleNamespace
+        self._save_source(source_id, SimpleNamespace(
+            pk=uid, username=prof["username"], full_name=prof["username"],
+            profile_pic_url=prof["profile_pic_url"], follower_count=prof["followers"],
+            following_count=prof["following"], media_count=prof["media_count"],
+            is_private=False, biography=None))
+
+        codes = list(prof["shortcodes"])
+        # try to extend the list past the first page (rate-gated; optional)
+        if amount == 0 or amount > len(codes):
+            progress(5, "Fetching full post list (guest pagination)\u2026")
+            ext = g.profile_posts(username)
+            if ext and ext.get("posts"):
+                seen = set(codes)
+                for p in ext["posts"]:
+                    if p["code"] not in seen:
+                        codes.append(p["code"])
+                        seen.add(p["code"])
+        if amount and amount > 0:
+            codes = codes[:amount]
+        if not codes:
+            progress(100, f"No posts found for @{username}")
+            return {"source_id": source_id, "posts": 0, "new_comments": 0}
+
+        total = len(codes)
+        stats = {"archived": 0, "failed": 0, "new_comments": 0}
+        lock = threading.Lock()
+        done = 0
+
+        def work(code):
+            _check_cancel(cancel)
+            if activity:
+                activity(code, f"post {code}: fetching (guest)")
+            try:
+                d = g.post(code)
+                if d is None:
+                    return {"archived": 0, "failed": 1, "new_comments": 0}
+                m = InstagramArchiver._WebMedia(d)
+                if activity:
+                    activity(code, f"post {code}: media + comments")
+
+                def tick(fetched, page=None):
+                    if activity:
+                        activity(code, f"post {code}: {fetched} comments fetched")
+
+                res = self._archive_post(source_id, m, download=True,
+                                         client=None, cancel=cancel, tick=tick,
+                                         guest_comments=d.get("comments_page") or [])
+                return {"archived": 1, "failed": 0, "new_comments": res["new_comments"]}
+            except JobCancelled:
+                raise
+            except Exception as e:
+                log.warning("guest archive %s failed: %s", code, e)
+                return {"archived": 0, "failed": 1, "new_comments": 0}
+            finally:
+                if activity:
+                    activity(code, None)
+
+        with ThreadPoolExecutor(max_workers=min(6, MAX_WORKERS)) as pool:
+            futures = [pool.submit(work, c) for c in codes]
+            for fut in as_completed(futures):
+                r = fut.result()
+                with lock:
+                    stats["archived"] += r["archived"]
+                    stats["failed"] += r["failed"]
+                    stats["new_comments"] += r["new_comments"]
+                    done += 1
+                    progress(6.0 + 90.0 * done / max(total, 1),
+                             f"Archiving @{username} (guest): {done}/{total}")
+
+        conn = db.get_conn(self.data_dir)
+        conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
+                     (_utcnow(), source_id))
+        conn.commit()
+        skipped = stats["failed"]
+        note = " (guest: only the first page of comments per post)" if total else ""
+        progress(100, f"Archived {total - skipped}/{total} posts for @{username}"
+                 + (f" ({skipped} skipped)" if skipped else "") + note)
         return {"source_id": source_id, "posts": total - skipped,
                 "new_posts": stats["archived"], "new_comments": stats["new_comments"]}
 
@@ -737,7 +1073,8 @@ class InstagramArchiver:
 
     def _archive_post(self, source_id: str, m, download: bool,
                       client: Optional[Client] = None,
-                      cancel: IsCancelledFn = NO_CANCEL, tick=None) -> dict:
+                      cancel: IsCancelledFn = NO_CANCEL, tick=None,
+                      guest_comments: Optional[list] = None) -> dict:
         conn = db.get_conn(self.data_dir)
         post_id = f"ig:{_a(m, 'pk')}"
         new_comments = 0
@@ -811,9 +1148,73 @@ class InstagramArchiver:
                 log.warning("media download failed for %s: %s", post_id, e)
                 db.replace_media(conn, post_id, self._urls_only(post_id, m))
 
-        new_comments = self._refresh_post_comments(source_id, m.pk, client=client,
-                                                   cancel=cancel, tick=tick)
+        if guest_comments is not None:
+            # guest mode: the public post page embeds its first comment page;
+            # upsert those directly (private API rejects anonymous clients).
+            new_comments = self._upsert_raw_comments(source_id, m.pk,
+                                                     guest_comments)
+            if tick:
+                tick(len(guest_comments), 1)
+        else:
+            new_comments = self._refresh_post_comments(source_id, m.pk,
+                                                       client=client,
+                                                       cancel=cancel, tick=tick)
         return {"archived": True, "new_comments": new_comments}
+
+    def _upsert_raw_comments(self, source_id: str, media_pk, comments: list) -> int:
+        """Upsert a list of raw web-API comment dicts (same shape the private
+        sweep parses). Returns how many were new."""
+        conn = db.get_conn(self.data_dir)
+        post_id = f"ig:{media_pk}"
+        new_count = 0
+        now = _utcnow()
+        for c in comments:
+            if not isinstance(c, dict) or not c.get("pk"):
+                continue
+            parent = None
+            if c.get("parent_comment_id"):
+                parent = str(c["parent_comment_id"])
+            author = c.get("user") or {}
+            username = author.get("username")
+            name = author.get("full_name") or username
+            db.upsert_comment_author(
+                conn, "instagram", author.get("pk"), username, name,
+                f"https://www.instagram.com/{username}/" if username else None,
+                now)
+            kind, murl = self._comment_media(c)
+            mpath = msha = None
+            if kind and murl:
+                try:
+                    mpath, msha = self._download_url(
+                        murl,
+                        os.path.join(self.media_dir, _safe_dir(post_id), "comments"),
+                        f"c{c['pk']}",
+                    )
+                except Exception as e:
+                    log.warning("comment media %s failed: %s", c["pk"], e)
+            first = db.upsert_comment(conn, {
+                "id": f"ig:{c['pk']}",
+                "post_id": post_id,
+                "external_id": str(c["pk"]),
+                "parent_external_id": parent,
+                "author_id": f"ig:{author.get('pk')}" if author.get("pk") else None,
+                "author_name": name,
+                "author_username": username,
+                "author_url": (f"https://www.instagram.com/{username}/"
+                               if username else None),
+                "text": c.get("text") or "",
+                "media_kind": kind,
+                "media_url": murl,
+                "media_path": mpath,
+                "media_sha256": msha,
+                "created_at": _iso(c.get("created_at")),
+                "first_archived_at": now,
+                "last_refreshed": now,
+            })
+            if first:
+                new_count += 1
+        conn.commit()
+        return new_count
 
     def _cl(self, client: Optional[Client] = None) -> Client:
         """Client to use: explicit per-thread one, else the run's active one."""
