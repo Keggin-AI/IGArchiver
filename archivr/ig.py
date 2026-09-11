@@ -278,6 +278,50 @@ class InstagramArchiver:
         return {"source_id": source_id, "posts": total - skipped,
                 "new_posts": stats["archived"], "new_comments": stats["new_comments"]}
 
+    def refresh_post(self, source_id: str, pk: str, progress: ProgressFn = NOOP,
+                     activity=None, cancel: IsCancelledFn = NO_CANCEL) -> dict:
+        """Refresh exactly one post: live counts, media, and a full comment
+        sweep. pk may be bare or 'ig:<pk>'."""
+        pk = str(pk).split(":", 1)[-1]
+        conn = db.get_conn(self.data_dir)
+        source = db.get_source(conn, source_id)
+        if source is None or source["platform"] != "instagram":
+            raise IgError("Source not found")
+        if self.is_logged_in():
+            cl = self.client
+            try:
+                cl.account_info()
+            except LoginRequired as e:
+                raise IgError(
+                    "Instagram session expired. Open Settings and log in again."
+                ) from e
+        else:
+            cl = self._guest_client()
+        self._active = cl
+
+        progress(5, f"Fetching post {pk}\u2026")
+        try:
+            m = cl.media_info(int(pk))
+        except Exception as e:
+            raise IgError(f"Could not fetch post {pk}: {e}") from e
+
+        def tick(fetched, page=None):
+            if activity:
+                msg = (f"post {pk}: {fetched} comments fetched"
+                       + (f" (page {page})" if page else ""))
+                activity(pk, msg)
+
+        progress(30, f"Archiving post {pk} (media + comments)\u2026")
+        self._archive_post(source_id, m, download=True, client=cl,
+                           cancel=cancel, tick=tick)
+        conn.execute(
+            "UPDATE sources SET last_refreshed = ? WHERE id = ?",
+            (_utcnow(), source_id),
+        )
+        conn.commit()
+        progress(100, f"Post {pk} refreshed")
+        return {"source_id": source_id, "posts": 1}
+
     def _archive_posts_parallel(self, source_id: str, medias: list,
                                 progress: ProgressFn, base: float, span: float,
                                 label: str, activity=None,
@@ -340,7 +384,9 @@ class InstagramArchiver:
         return stats
 
     def refresh_user(self, source_id: str, progress: ProgressFn = NOOP,
-                     activity=None, cancel: IsCancelledFn = NO_CANCEL) -> dict:
+                     activity=None, cancel: IsCancelledFn = NO_CANCEL,
+                     only: Optional[List[str]] = None,
+                     exclude: Optional[List[str]] = None) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "instagram":
@@ -361,12 +407,19 @@ class InstagramArchiver:
         self._active = cl
 
         # All archived posts — refresh covers everything, not a fixed window.
+        # Optional selection: only=[] is "all"; exclude drops specific ones.
         rows = conn.execute(
             """SELECT external_id, like_count, comment_count
                FROM posts WHERE source_id = ? ORDER BY taken_at DESC""",
             (source_id,),
         ).fetchall()
         all_pks = [r["external_id"] for r in rows]
+        if only:
+            wanted = {str(x).split(":", 1)[-1] for x in only}
+            all_pks = [p for p in all_pks if p in wanted]
+        if exclude:
+            skip = {str(x).split(":", 1)[-1] for x in exclude}
+            all_pks = [p for p in all_pks if p not in skip]
 
         # --- 1. Bulk integrity: re-hash local files at high concurrency ---
         ok, repaired_files = integrity.verify_source(

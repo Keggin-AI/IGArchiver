@@ -236,7 +236,8 @@ class FacebookArchiver:
 
     def refresh_page(self, source_id: str, progress: ProgressFn = NOOP,
                      activity: Optional[ActivityFn] = None,
-                     cancel: IsCancelledFn = NO_CANCEL) -> dict:
+                     cancel: IsCancelledFn = NO_CANCEL,
+                     only=None, exclude=None) -> dict:
         conn = db.get_conn(self.data_dir)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "facebook":
@@ -247,6 +248,13 @@ class FacebookArchiver:
             raise FbError("No token available for this page \u2014 add a token in Settings.")
 
         posts = self._get_posts(page_id, 25, token, progress)
+        # Optional selection: only=[] is "all"; exclude drops specific ones.
+        if only:
+            wanted = {str(x).split(":", 1)[-1] for x in only}
+            posts = [p for p in posts if p.get("id", "").split(":", 1)[-1] in wanted]
+        if exclude:
+            skip = {str(x).split(":", 1)[-1] for x in exclude}
+            posts = [p for p in posts if p.get("id", "").split(":", 1)[-1] not in skip]
         done = 0
         lock = threading.Lock()
 
@@ -314,6 +322,38 @@ class FacebookArchiver:
         progress(100, msg)
         return {"source_id": source_id, "posts": len(rows),
                 "new_comments": new_comments, "repaired_media": repaired_count}
+
+    def refresh_post(self, source_id: str, post_id: str,
+                     progress: ProgressFn = NOOP,
+                     activity: Optional[ActivityFn] = None,
+                     cancel: IsCancelledFn = NO_CANCEL) -> dict:
+        """Refresh one Facebook post (counts, media, comments)."""
+        conn = db.get_conn(self.data_dir)
+        source = db.get_source(conn, source_id)
+        if source is None or source["platform"] != "facebook":
+            raise FbError("Source not found")
+        page_id = source["external_id"]
+        token = self._token_for(page_id)
+        if not token:
+            raise FbError("No token available for this page \u2014 add a token in Settings.")
+        fb_id = post_id.split(":", 1)[-1]
+        fields = ("id,created_time,message,permalink_url,full_picture,shares,"
+                  "reactions.summary(true),comments.summary(true),"
+                  "attachments{media_type,title,url,description,"
+                  "media{image{src},source,is_playable},"
+                  "subattachments{media_type,media{image{src},source},url,title}},"
+                  "message_tags{id,name,type}")
+        try:
+            p = self.api(fb_id, {"fields": fields}, token)
+        except FbError as e:
+            raise FbError(f"Could not fetch post {post_id}: {e}") from e
+        progress(30, f"Archiving post {fb_id}\u2026")
+        self._archive_post(source_id, p, token, download=True)
+        conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
+                     (_utcnow(), source_id))
+        conn.commit()
+        progress(100, f"Post {fb_id} refreshed")
+        return {"source_id": source_id, "posts": 1}
 
     # ---------------- internals ----------------
 

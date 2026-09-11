@@ -64,8 +64,35 @@ const state = {
   postsOffset: 0,
   tagFilter: "",
   commentSort: "oldest",
+  selectedPosts: new Set(),   // post ids checked for selective refresh
+  selectionActive: false,     // true once the user unchecks the All toggle
   pollTimer: null,
 };
+
+function dateParams() {
+  // Build the query-string date filter from the controls, posts and comments share the shape
+  const mode = $("#dateMode") ? $("#dateMode").value : "all";
+  const a = $("#dateA") ? $("#dateA").value : "";
+  const b = $("#dateB") ? $("#dateB").value : "";
+  const p = new URLSearchParams();
+  if (mode === "on" && a) p.set("on", a);
+  else if (mode === "after" && a) p.set("after", a);
+  else if (mode === "before" && a) p.set("before", a);
+  else if (mode === "between") {
+    if (a) p.set("after", a);
+    if (b) p.set("before", b);
+  }
+  return p;
+}
+
+function syncDateVisibility() {
+  const mode = $("#dateMode").value;
+  const showA = mode !== "all";
+  $("#dateA").classList.toggle("hidden", !showA);
+  $("#dateB").classList.toggle("hidden", mode !== "between");
+  $("#dateSep").classList.toggle("hidden", mode !== "between");
+  $("#dateClear").classList.toggle("hidden", !showA);
+}
 
 // ---------- status ----------
 async function loadStatus() {
@@ -368,10 +395,18 @@ function openSource(sourceId) {
   state.currentSource = sourceId;
   state.postsOffset = 0;
   state.tagFilter = "";
+  state.selectedPosts.clear();
+  state.selectionActive = false;
   const s = state.sources.find((x) => x.id === sourceId);
   $("#postsTitle").textContent = (s ? s.name + " — " : "") + "Posts";
   $("#tagFilter").value = "";
   $("#sortOrder").value = "newest";
+  $("#dateMode").value = "all";
+  $("#dateA").value = "";
+  $("#dateB").value = "";
+  syncDateVisibility();
+  $("#selToggle").checked = true;
+  updateSelectionUi();
   $("#posts").classList.remove("hidden");
   loadTagFilter(sourceId);
   loadPosts(sourceId, true);
@@ -406,12 +441,16 @@ async function loadPosts(sourceId, reset) {
   try {
     const tag = state.tagFilter ? "&tag=" + encodeURIComponent(state.tagFilter) : "";
     const sort = "&sort=" + ($( "#sortOrder").value === "oldest" ? "oldest" : "newest");
-    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${sort}`);
+    const dates = dateParams();
+    const ds = dates.toString() ? "&" + dates.toString() : "";
+    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${sort}${ds}`);
     renderPosts(d.posts);
     state.postsOffset += d.posts.length;
     $("#loadMoreWrap").classList.toggle("hidden", state.postsOffset >= d.total);
-    $("#postCount").textContent = `${d.total} post${d.total === 1 ? "" : "s"}`
-      + (state.tagFilter ? " with this tag" : "");
+    let label = `${d.total} post${d.total === 1 ? "" : "s"}`;
+    if (state.tagFilter) label += " with this tag";
+    if (dates.toString()) label += " in range";
+    $("#postCount").textContent = label;
   } catch (e) {
     toast(e.message, true);
   }
@@ -424,6 +463,60 @@ $("#tagFilter").addEventListener("change", () => {
 $("#sortOrder").addEventListener("change", () => {
   if (state.currentSource) loadPosts(state.currentSource, true);
 });
+["#dateMode", "#dateA", "#dateB"].forEach((sel) => {
+  $(sel).addEventListener("change", () => {
+    syncDateVisibility();
+    if (state.currentSource) loadPosts(state.currentSource, true);
+  });
+});
+$("#dateClear").addEventListener("click", () => {
+  $("#dateMode").value = "all";
+  $("#dateA").value = "";
+  $("#dateB").value = "";
+  syncDateVisibility();
+  if (state.currentSource) loadPosts(state.currentSource, true);
+});
+
+// ---------- selection + per-post refresh ----------
+function updateSelectionUi() {
+  const n = state.selectedPosts.size;
+  const btn = $("#refreshSelected");
+  btn.classList.toggle("hidden", n === 0);
+  btn.textContent = n ? `Refresh selected (${n})` : "Refresh selected";
+}
+
+$("#selToggle").addEventListener("change", () => {
+  state.selectionActive = !$("#selToggle").checked;
+  state.selectedPosts.clear();
+  document.querySelectorAll("#postGrid .sel").forEach((cb) => { cb.checked = false; });
+  updateSelectionUi();
+});
+
+$("#refreshSelected").addEventListener("click", async () => {
+  const ids = [...state.selectedPosts];
+  if (!ids.length) return;
+  if (!confirm(`Refresh ${ids.length} selected post(s) now?`)) return;
+  try {
+    const d = await api("/api/refresh", {
+      method: "POST",
+      body: JSON.stringify({ source_id: state.currentSource, only: ids }),
+    });
+    toast("Job started: " + d.title);
+    watchJob(d.job_id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+async function refreshOnePost(postId) {
+  try {
+    const d = await api(`/api/posts/${encodeURIComponent(postId)}/refresh`, { method: "POST" });
+    toast("Job started: " + d.title);
+    watchJob(d.job_id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
 
 function renderPosts(posts) {
   const grid = $("#postGrid");
@@ -477,6 +570,32 @@ function renderPosts(posts) {
     meta.append(cap, counts);
 
     card.append(thumb, meta);
+
+    // per-post controls: selection checkbox + single-post refresh button
+    const tools = document.createElement("div");
+    tools.className = "post-tools";
+    const sel = document.createElement("input");
+    sel.type = "checkbox";
+    sel.className = "sel";
+    sel.title = "Include this post in 'Refresh selected'";
+    sel.checked = state.selectedPosts.has(p.id);
+    sel.addEventListener("click", (e) => e.stopPropagation());
+    sel.addEventListener("change", () => {
+      if (sel.checked) state.selectedPosts.add(p.id);
+      else state.selectedPosts.delete(p.id);
+      updateSelectionUi();
+    });
+    const btnRef = document.createElement("button");
+    btnRef.className = "mini-refresh";
+    btnRef.textContent = "⟳";
+    btnRef.title = "Refresh this post (counts, media, comments)";
+    btnRef.addEventListener("click", (e) => {
+      e.stopPropagation();
+      refreshOnePost(p.id);
+    });
+    tools.append(sel, btnRef);
+    card.appendChild(tools);
+
     card.style.position = "relative";
     card.addEventListener("click", () => openPost(p.id));
     grid.appendChild(card);
@@ -614,6 +733,47 @@ function renderModalContent(d) {
   comments.className = "comments";
   const h3 = document.createElement("h3");
   h3.textContent = `Comments (${d.comments.length})`;
+  // comment date filter + sort, applied server-side via refetch
+  const ctools = document.createElement("span");
+  ctools.className = "comment-tools";
+  const cdateMode = document.createElement("select");
+  cdateMode.className = "comment-date-mode";
+  cdateMode.title = "Filter comments by date posted";
+  cdateMode.innerHTML = '<option value="all">All dates</option>'
+    + '<option value="after">After…</option>'
+    + '<option value="before">Before…</option>'
+    + '<option value="between">Between…</option>'
+    + '<option value="on">On…</option>';
+  const cdateA = document.createElement("input");
+  cdateA.type = "date";
+  cdateA.className = "comment-date hidden";
+  const csep = document.createElement("span");
+  csep.className = "hidden";
+  csep.textContent = "–";
+  const cdateB = document.createElement("input");
+  cdateB.type = "date";
+  cdateB.className = "comment-date hidden";
+  ctools.append(cdateMode, cdateA, csep, cdateB);
+  cdateMode.addEventListener("change", () => {
+    const m = cdateMode.value;
+    cdateA.classList.toggle("hidden", m === "all");
+    cdateB.classList.toggle("hidden", m !== "between");
+    csep.classList.toggle("hidden", m !== "between");
+    refetchComments();
+  });
+  [cdateA, cdateB].forEach((el) => el.addEventListener("change", refetchComments));
+  async function refetchComments() {
+    const p = new URLSearchParams();
+    const m = cdateMode.value, a = cdateA.value, b = cdateB.value;
+    if (m === "on" && a) p.set("con", a);
+    else if (m === "after" && a) p.set("cafter", a);
+    else if (m === "before" && a) p.set("cbefore", a);
+    else if (m === "between") { if (a) p.set("cafter", a); if (b) p.set("cbefore", b); }
+    try {
+      const dd = await api("/api/posts/" + encodeURIComponent(d.post.id) + (p.toString() ? "?" + p.toString() : ""));
+      renderModalContent(dd);  // re-render modal with filtered comments
+    } catch (e) { toast(e.message, true); }
+  }
   const csort = document.createElement("select");
   csort.className = "comment-sort";
   csort.title = "Sort comments by time posted";
@@ -626,7 +786,7 @@ function renderModalContent(d) {
   });
   const h3wrap = document.createElement("span");
   h3wrap.className = "comments-head";
-  h3wrap.append(h3, csort);
+  h3wrap.append(h3, csort, ctools);
   comments.appendChild(h3wrap);
   // comment sort: oldest-first (default) or newest-first, top-level + replies
   const commentDir = state.commentSort === "newest" ? -1 : 1;

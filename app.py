@@ -140,16 +140,24 @@ def api_refresh():
     source = db.get_source(conn, source_id)
     if source is None:
         return jsonify({"error": "Source not found"}), 404
+    # Optional selection: post ids to refresh. With "only": refresh just those
+    # posts; with "exclude": refresh everything except them. Empty = all.
+    only = body.get("only") or []
+    exclude = body.get("exclude") or []
 
     if source["platform"] == "instagram":
         def run(progress, activity, cancel):
             return ig_archiver.refresh_user(source_id, progress, activity=activity,
-                                            cancel=cancel)
+                                            cancel=cancel,
+                                            only=only, exclude=exclude)
     else:
         def run(progress, activity, cancel):
             return fb_archiver.refresh_page(source_id, progress, activity=activity,
                                             cancel=cancel)
     title = f"Refresh {source['name'] or source_id}"
+    n = len(only) if only else None
+    if only:
+        title += f" ({len(only)} selected)"
     jid = jobs_mgr.start(title, run)
     return jsonify({"job_id": jid, "title": title})
 
@@ -167,6 +175,34 @@ def api_job_cancel(jid):
     if not jobs_mgr.cancel(jid):
         return jsonify({"error": "Job not found or not running"}), 404
     return jsonify({"ok": True})
+
+
+@app.post("/api/posts/<post_id>/refresh")
+def api_post_refresh(post_id):
+    """Refresh a single post: counts, media, comments."""
+    conn = db.get_conn(DATA_DIR)
+    row = conn.execute(
+        """SELECT p.id, p.source_id, s.platform FROM posts p
+           JOIN sources s ON s.id = p.source_id WHERE p.id = ?""",
+        (post_id,),
+    ).fetchone()
+    if row is None:
+        return jsonify({"error": "Post not found"}), 404
+
+    if row["platform"] == "instagram":
+        pk = row["id"].split(":", 1)[1]
+
+        def run(progress, activity, cancel):
+            return ig_archiver.refresh_post(row["source_id"], pk, progress,
+                                            activity=activity, cancel=cancel)
+        title = f"Refresh post {post_id}"
+    else:
+        def run(progress, activity, cancel):
+            return fb_archiver.refresh_post(row["source_id"], row["id"], progress,
+                                            activity=activity, cancel=cancel)
+        title = f"Refresh post {post_id}"
+    jid = jobs_mgr.start(title, run)
+    return jsonify({"job_id": jid, "title": title})
 
 
 @app.get("/api/jobs")
@@ -243,6 +279,37 @@ def api_posts():
         # LIKE with the quoted key/value keeps it exact even inside longer names
         tag_clause = "AND p.tags LIKE ?"
         params.append(f'%"username": "{tag}"%')
+    # date filters on taken_at (ISO UTC strings compare correctly as text):
+    #   after=DATE    -> taken_at >= DATE  (00:00 that day)
+    #   before=DATE   -> taken_at <  next day (exclusive of that day)
+    #   on=DATE       -> exactly that day (overrides after/before)
+    #   from/to       -> inclusive between, same as after/before with full dates
+    def _day_clause(arg, op_ge: bool) -> str:
+        return f"AND p.taken_at {'>=' if op_ge else '<'} ?"
+
+    from datetime import datetime, timedelta
+
+    def _next_day(d: str) -> str:
+        try:
+            dt = datetime.fromisoformat(d)
+        except ValueError:
+            return d
+        return (dt + timedelta(days=1)).date().isoformat()
+
+    date_clause = ""
+    on = (request.args.get("on") or "").strip()
+    if on:
+        date_clause = "AND p.taken_at >= ? AND p.taken_at < ?"
+        params += [on, _next_day(on)]
+    else:
+        after = (request.args.get("after") or "").strip()
+        if after:
+            date_clause += _day_clause(after, True)
+            params.append(after)
+        before = (request.args.get("before") or "").strip()
+        if before:
+            date_clause += _day_clause(before, False)
+            params.append(_next_day(before))
     rows = conn.execute(
         """SELECT p.id, p.source_id, p.permalink, p.media_type, p.caption,
                   p.taken_at, p.like_count, p.comment_count, p.share_count,
@@ -265,13 +332,13 @@ def api_posts():
                     (SELECT mf5.source_url FROM media_files mf5 WHERE mf5.post_id = p.id
                        ORDER BY mf5.position LIMIT 1)
                   ) AS thumb_url
-           FROM posts p WHERE p.source_id = ?""" + tag_clause + f"""
+           FROM posts p WHERE p.source_id = ?""" + tag_clause + date_clause + f"""
            ORDER BY p.taken_at {order} LIMIT ? OFFSET ?""",
         params + [limit, offset],
     ).fetchall()
     count_params = params + []
     total = conn.execute(
-        f"SELECT COUNT(*) AS n FROM posts p WHERE p.source_id = ? {tag_clause}",
+        f"SELECT COUNT(*) AS n FROM posts p WHERE p.source_id = ? {tag_clause} {date_clause}",
         count_params,
     ).fetchone()["n"]
     return jsonify({
@@ -294,10 +361,37 @@ def api_post(post_id):
     media = conn.execute(
         "SELECT * FROM media_files WHERE post_id = ? ORDER BY position", (post_id,)
     ).fetchall()
+    # Comments: optional date filters on created_at, same semantics as posts
+    # (after/before/on). Sorting happens client-side so the UI can re-sort
+    # without re-fetching.
+    from datetime import datetime, timedelta
+
+    def _next_day(d: str) -> str:
+        try:
+            dt = datetime.fromisoformat(d)
+        except ValueError:
+            return d
+        return (dt + timedelta(days=1)).date().isoformat()
+
+    cclause = ""
+    cparams: list = [post_id]
+    con = (request.args.get("con") or "").strip()
+    if con:
+        cclause = "AND created_at >= ? AND created_at < ?"
+        cparams += [con, _next_day(con)]
+    else:
+        cafter = (request.args.get("cafter") or "").strip()
+        if cafter:
+            cclause += "AND created_at >= ?"
+            cparams.append(cafter)
+        cbefore = (request.args.get("cbefore") or "").strip()
+        if cbefore:
+            cclause += "AND created_at < ?"
+            cparams.append(_next_day(cbefore))
     comments = conn.execute(
-        """SELECT * FROM comments WHERE post_id = ? ORDER BY
-           (parent_external_id IS NOT NULL), created_at ASC""",
-        (post_id,),
+        f"""SELECT * FROM comments WHERE post_id = ? {cclause} ORDER BY
+            (parent_external_id IS NOT NULL), created_at ASC""",
+        cparams,
     ).fetchall()
     return jsonify({
         "post": _row(row),

@@ -81,7 +81,24 @@
         <option value="newest">Newest first</option>
         <option value="oldest">Oldest first</option>
       </select>
+      <select id="dateMode" title="Filter posts by date posted">
+        <option value="all">All dates</option>
+        <option value="after">After…</option>
+        <option value="before">Before…</option>
+        <option value="between">Between…</option>
+        <option value="on">On…</option>
+      </select>
+      <input id="dateA" type="date" class="hidden" title="Start date">
+      <span id="dateSep" class="hidden">–</span>
+      <input id="dateB" type="date" class="hidden" title="End date">
+      <button id="dateClear" class="secondary hidden" title="Clear date filter">×</button>
       <span id="postCount" class="post-count"></span>
+      <span class="spacer"></span>
+      <button id="refreshSelected" class="secondary hidden"
+              title="Refresh only the checked posts">Refresh selected</button>
+      <label class="check" title="Include/exclude posts from a full source refresh">
+        <input id="selToggle" type="checkbox" checked> All
+      </label>
     </div>
     <div id="postGrid" class="post-grid"></div>
     <div id="loadMoreWrap" class="center hidden"><button id="loadMore">Load more</button></div>
