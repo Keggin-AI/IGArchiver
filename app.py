@@ -447,5 +447,8 @@ def _row(r):
 if __name__ == "__main__":
     os.makedirs(DATA_DIR, exist_ok=True)
     db.get_conn(DATA_DIR)  # create schema up front
-    print("olIGArchivist running at http://127.0.0.1:5000")
-    app.run(host="127.0.0.1", port=5000, threaded=True, debug=False)
+    # Bind to all interfaces so phones/laptops on the same LAN can open the
+    # archive too (e.g. http://<this-pc-ip>:5000). No auth: keep it LAN-only
+    # and don't port-forward it to the internet.
+    print("olIGArchivist running at http://127.0.0.1:5000 (LAN: http://<this-pc-ip>:5000)")
+    app.run(host="0.0.0.0", port=5000, threaded=True, debug=False)
