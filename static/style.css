@@ -270,7 +270,11 @@ select.comment-sort:focus { outline: none; border-color: var(--accent); }
 .comment .handle:hover { text-decoration: underline; }
 .comment .when { color: var(--muted); font-size: 11px; }
 .comment .txt { margin-top: 2px; white-space: pre-wrap; word-break: break-word; }
-.comment .hash { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.comment .hash { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+
+/* integrity block: full hashes/URLs wrap instead of truncating */
+.integrity .comment .txt,
+.integrity .comment .hash { word-break: break-all; user-select: all; cursor: text; }
 
 .empty { color: var(--muted); text-align: center; padding: 30px 0; }
 

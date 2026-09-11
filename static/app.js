@@ -53,9 +53,6 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
-function shortHash(h) {
-  return h ? h.slice(0, 16) + "…" : null;
-}
 
 // ---------- state ----------
 const state = {
@@ -731,7 +728,7 @@ function renderModalContent(d) {
     row.className = "comment";
     const line = document.createElement("div");
     line.className = "txt";
-    const sha = m.sha256 ? shortHash(m.sha256) : "not downloaded";
+    const sha = m.sha256 ? m.sha256 : "not downloaded";
     line.textContent = `#${m.position + 1} [${m.kind}] sha256 ${sha}`;
     const url = document.createElement("div");
     url.className = "hash";
