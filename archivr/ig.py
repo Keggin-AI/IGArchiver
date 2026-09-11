@@ -186,6 +186,17 @@ class InstagramArchiver:
             return False
 
     def session_user(self) -> Optional[str]:
+        # the saved session file holds cookies/device state but not the
+        # username, so keep it in a sidecar file written at login
+        sidecar = self.session_path + ".user"
+        if os.path.exists(sidecar):
+            try:
+                with open(sidecar, "r", encoding="utf-8") as f:
+                    u = f.read().strip()
+                    if u:
+                        return u
+            except Exception:
+                pass
         try:
             return self.client.username
         except Exception:
@@ -200,6 +211,11 @@ class InstagramArchiver:
             self.client.dump_settings(self.session_path)
         except Exception as e:
             raise IgError(f"Login OK but could not save session: {e}") from e
+        try:
+            with open(self.session_path + ".user", "w", encoding="utf-8") as f:
+                f.write(username)
+        except Exception:
+            pass
         return self.session_user() or username
 
     def logout(self) -> None:
@@ -226,6 +242,10 @@ class InstagramArchiver:
             del _tls.client
         try:
             os.remove(self.session_path)
+        except FileNotFoundError:
+            pass
+        try:
+            os.remove(self.session_path + ".user")
         except FileNotFoundError:
             pass
 
