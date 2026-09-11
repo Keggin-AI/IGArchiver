@@ -440,7 +440,7 @@ async function loadPosts(sourceId, reset) {
   }
   try {
     const tag = state.tagFilter ? "&tag=" + encodeURIComponent(state.tagFilter) : "";
-    const sort = "&sort=" + ($( "#sortOrder").value === "oldest" ? "oldest" : "newest");
+    const sort = "&sort=" + encodeURIComponent($("#sortOrder").value || "newest");
     const dates = dateParams();
     const ds = dates.toString() ? "&" + dates.toString() : "";
     const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${sort}${ds}`);

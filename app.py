@@ -269,8 +269,24 @@ def api_posts():
     conn = db.get_conn(DATA_DIR)
     offset = int(request.args.get("offset", 0))
     limit = min(int(request.args.get("limit", POSTS_PER_PAGE)), 200)
-    # sort: newest first (default) or oldest first
-    order = "ASC" if request.args.get("sort") == "oldest" else "DESC"
+    # sort: date (newest/oldest, default), or engagement (likes/comments),
+    # each ascending or descending via the _asc suffix.
+    sort = (request.args.get("sort") or "newest").strip()
+    sort_asc = sort.endswith("_asc")
+    if sort_asc:
+        sort = sort[:-4]
+    sort_map = {
+        "newest":    ("p.taken_at", "DESC"),
+        "oldest":    ("p.taken_at", "ASC"),
+        "likes":     ("p.like_count", "DESC"),
+        "comments":  ("p.comment_count", "DESC"),
+    }
+    if sort not in sort_map:
+        sort = "newest"
+    col, default_dir = sort_map[sort]
+    order = "ASC" if sort_asc else default_dir
+    # secondary sort keeps ordering stable for ties (equal counts)
+    order_sql = f"{col} {order}, p.taken_at DESC"
     # tag filter: match posts whose tags JSON contains "username":"<tag>"
     tag = (request.args.get("tag") or "").strip().lower()
     tag_clause = ""
@@ -333,7 +349,7 @@ def api_posts():
                        ORDER BY mf5.position LIMIT 1)
                   ) AS thumb_url
            FROM posts p WHERE p.source_id = ?""" + tag_clause + date_clause + f"""
-           ORDER BY p.taken_at {order} LIMIT ? OFFSET ?""",
+           ORDER BY {order_sql} LIMIT ? OFFSET ?""",
         params + [limit, offset],
     ).fetchall()
     count_params = params + []
