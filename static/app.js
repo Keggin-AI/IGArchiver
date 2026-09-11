@@ -104,9 +104,12 @@ async function loadStatus() {
       igChip.className = "chip ok";
       $("#igStatus").textContent = "Logged in as @" + (ig.username || "");
       $("#igStatus").className = "status-line ok";
+      $("#igLogout").classList.remove("hidden");
     } else {
       igChip.textContent = "Instagram: not logged in";
       igChip.className = "chip bad";
+      $("#igStatus").textContent = "";
+      $("#igLogout").classList.add("hidden");
     }
     if (fb.configured) {
       const me = fb.me;
@@ -140,6 +143,17 @@ async function loadFbPages() {
 }
 
 // ---------- settings forms ----------
+$("#igLogout").addEventListener("click", async () => {
+  if (!confirm("Log out of Instagram? Archived data is kept — you'll just need to log in with the next account.")) return;
+  try {
+    await api("/api/ig/logout", { method: "POST" });
+    toast("Logged out");
+    loadStatus();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
 $("#igLoginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const btn = e.target.querySelector("button");

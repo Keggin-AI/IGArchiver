@@ -77,6 +77,12 @@ def api_ig_login():
     return jsonify({"ok": True, "username": user})
 
 
+@app.post("/api/ig/logout")
+def api_ig_logout():
+    ig_archiver.logout()
+    return jsonify({"ok": True, "username": None})
+
+
 @app.post("/api/fb/token")
 def api_fb_token():
     body = request.get_json(silent=True) or {}

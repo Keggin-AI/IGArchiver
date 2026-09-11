@@ -202,6 +202,33 @@ class InstagramArchiver:
             raise IgError(f"Login OK but could not save session: {e}") from e
         return self.session_user() or username
 
+    def logout(self) -> None:
+        """Discard the saved session and reset every cached client.
+        The new login flow never deletes archived data — this only clears
+        credentials."""
+        # best-effort server-side logout so the session token is invalidated
+        try:
+            if self.is_logged_in():
+                self.client.logout()
+        except Exception:
+            pass
+        for cl in (self.client, getattr(self, "_active", None)):
+            if cl is not None:
+                try:
+                    cl.set_uuids(None)
+                except Exception:
+                    pass
+        self.client = Client()
+        self.client.delay_range = [0.3, 1.0]
+        self.client.request_timeout = REQUEST_TIMEOUT
+        self._active = None
+        if hasattr(_tls, "client"):
+            del _tls.client
+        try:
+            os.remove(self.session_path)
+        except FileNotFoundError:
+            pass
+
     def _ensure_session(self) -> None:
         if not self.is_logged_in():
             raise IgError("Not logged in to Instagram \u2014 add credentials in Settings first.")
