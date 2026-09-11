@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
@@ -145,7 +146,8 @@ class WebGuest:
     # ---------------- profile ----------------
 
     def profile(self, username: str) -> dict:
-        """Public profile data from the profile page HTML (no rate gate)."""
+        """Public profile data from the profile page HTML (no rate gate).
+        Also extracts the post-list pagination cursor embedded in the page."""
         html = self._get_html(f"https://www.instagram.com/{username}/")
         m = re.search(r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"', html)
         followers = following = posts = None
@@ -172,7 +174,7 @@ class WebGuest:
         if pm2:
             pic = pm2.group(1).replace("&amp;", "&")
         # first batch of post shortcodes embedded in the page (grid links are
-        # relative paths like /p/CODE/ and /reel/CODE/)
+        # relative paths like /p/CODE/ and /reel/CODE/) + pagination cursor
         codes = []
         seen = set()
         for cm in re.finditer(r'/(?:p|reel)/([A-Za-z0-9_-]{5,20})', html):
@@ -180,9 +182,32 @@ class WebGuest:
             if c not in seen:
                 seen.add(c)
                 codes.append(c)
+        posts_cursor = None
+        for b in self._sjs_blobs(html):
+            if "polaris_ordered_timeline_connection" not in b:
+                continue
+            try:
+                d = json.loads(b)
+            except Exception:
+                continue
+            conns = []
+            self._find_dicts(d, "polaris_ordered_timeline_connection", conns)
+            for c in conns:
+                cursor = (c.get("page_info") or {}).get("end_cursor")
+                if cursor:
+                    posts_cursor = cursor
+                    break
+            if posts_cursor:
+                break
+        # page context for later /api/graphql pagination (lsd + rev)
+        self._last_profile_html = html
+        # page-level context values the /api/graphql form requires
+        rev = re.search(r'"client_revision":(\d+)', html)
         return {"id": uid, "username": username, "followers": followers,
                 "following": following, "media_count": posts,
-                "profile_pic_url": pic, "shortcodes": codes}
+                "profile_pic_url": pic, "shortcodes": codes,
+                "posts_cursor": posts_cursor,
+                "rev": rev.group(1) if rev else None}
 
     def post(self, shortcode: str) -> Optional[dict]:
         """Full media dict for a post from its public page: pk, code, caption,
@@ -190,6 +215,8 @@ class WebGuest:
         first page of comments (comments_connection, incl. giphy payloads).
         Returns None for private/deleted/restricted posts."""
         html = self._get_html(f"https://www.instagram.com/p/{shortcode}/")
+        # keep the page context for later /api/graphql pagination calls (lsd)
+        self._last_post_html = html
         i = html.find("image_versions2")
         if i == -1:
             return None
@@ -242,8 +269,145 @@ class WebGuest:
             } for k in kids],
             "comments_page": [e.get("node") or {}
                               for e in ((node.get("comments_connection") or {}).get("edges")) or []],
+            "comments_cursor": ((node.get("comments_connection") or {}).get("page_info") or {}).get("end_cursor"),
         }
         return out
+
+    # ---------------- guest GraphQL pagination (/api/graphql) ----------------
+
+    GRAPHQL_URL = "https://www.instagram.com/api/graphql"
+    DOC_POSTS_PAGE = "27553725110923321"     # ProfilePostsTabContentQuery
+    DOC_COMMENTS_PAGE = "27659279553772821"  # PostCommentsPaginationQuery
+
+    def _gql(self, page_html: str, page_url: str, route: str,
+             friendly_name: str, doc_id: str, variables: dict) -> Optional[dict]:
+        """POST one page-fetch to /api/graphql exactly like the web app's
+        Relay runtime (comet form params + browser headers). page_html is the
+        HTML the session loaded most recently (source of lsd/csrf/rev)."""
+        self._warm()
+        csrf = self._s.cookies.get("csrftoken")
+        lsd = re.search(r'"LSD",\[\],\{"token":"([^"]+)"', page_html)
+        lsd = lsd.group(1) if lsd else csrf
+        if not csrf or not lsd:
+            return None
+        rev = re.search(r'"client_revision":(\d+)', page_html)
+        rev = rev.group(1) if rev else "1047337441"
+        form = {
+            "av": "0", "__d": "www", "__user": "0", "__a": "1",
+            "__req": "g", "__hs": "20707.HYP:instagram_web_pkg.2.1...0",
+            "dpr": "1", "__ccg": "EXCELLENT", "__rev": rev,
+            "__s": "x", "__comet_req": "7", "lsd": lsd,
+            "jazoest": "22349", "__spin_r": rev, "__spin_b": "trunk",
+            "__spin_t": str(int(datetime.now(timezone.utc).timestamp())),
+            "__crn": route,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": friendly_name,
+            "server_timestamps": "true",
+            "variables": json.dumps(variables, separators=(",", ":")),
+            "doc_id": doc_id,
+        }
+        r = self._s.post(self.GRAPHQL_URL,
+                         headers={"accept": "*/*",
+                                  "content-type": "application/x-www-form-urlencoded",
+                                  "origin": "https://www.instagram.com",
+                                  "referer": page_url,
+                                  "x-asbd-id": "359341",
+                                  "x-csrftoken": csrf,
+                                  "x-fb-friendly-name": friendly_name,
+                                  "x-fb-lsd": lsd,
+                                  "x-ig-app-id": self.UA_APP_ID,
+                                  "x-ig-max-touch-points": "2"},
+                         data=form, timeout=30)
+        if r.status_code != 200:
+            return None
+        try:
+            return r.json()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _wrap_cursor(cursor: str) -> str:
+        """Comment pagination expects the cursor JSON-wrapped."""
+        return json.dumps({"is_server_cursor_inverse": True,
+                           "server_cursor": cursor})
+
+    def all_shortcodes(self, username: str, profile: dict,
+                       limit: int = 0) -> list:
+        """Every public post shortcode. Drives ProfilePostsTabContentQuery
+        from page 1 (after=None) so the API hands us the cursor chain — the
+        profile HTML grid alone only carries the first 12."""
+        html = (getattr(self, "_last_profile_html", "")
+                or f'{{"client_revision":{profile.get("rev") or 1047337441}}}')
+        seen = set()
+        codes = []
+        cursor = None
+        while limit == 0 or len(codes) < limit:
+            d = self._gql(html, f"https://www.instagram.com/{username}/",
+                          "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
+                          "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery",
+                          self.DOC_POSTS_PAGE,
+                          {"after": cursor, "first": 12, "username": username,
+                           "is_post_tab_loaded": True})
+            if not d:
+                break
+            u = ((d.get("data") or {}).get("xig_user_by_username")) or {}
+            conn = u.get("polaris_ordered_timeline_connection") or {}
+            edges = conn.get("edges") or []
+            if not edges:
+                break
+            for e in edges:
+                code = (e.get("node") or {}).get("code")
+                if code and code not in seen:
+                    seen.add(code)
+                    codes.append(code)
+            pi = conn.get("page_info") or {}
+            cursor = pi.get("end_cursor")
+            if not (pi.get("has_next_page") and cursor):
+                break
+            time.sleep(1.0)
+        if limit and len(codes) > limit:
+            codes = codes[:limit]
+        return codes
+
+    def post_comments(self, shortcode: str, post: dict,
+                      max_pages: int = 0) -> list:
+        """ALL comments of a public post: the page-embedded first batch plus
+        PostCommentsPaginationQuery pages (wrapped cursor). max_pages 0 = all."""
+        comments = list(post.get("comments_page") or [])
+        cursor = post.get("comments_cursor")
+        pk = str(post["pk"])
+        pages = 0
+        seen = {c.get("pk") for c in comments if isinstance(c, dict)}
+        while cursor and (max_pages == 0 or pages < max_pages):
+            # the GraphQL form needs the page's LSD token — reuse the HTML the
+            # session fetched for this post (stored by post())
+            html = getattr(self, "_last_post_html", "") or '{"client_revision":1047337441}'
+            # page-embedded cursors are raw server cursors; API-returned ones
+            # arrive already JSON-wrapped — pass through whatever we got
+            after = cursor if cursor.startswith("{") else self._wrap_cursor(cursor)
+            d = self._gql(html, f"https://www.instagram.com/p/{shortcode}/",
+                          "comet.igweb.PolarisLoggedOutDesktopWWWPostRoute",
+                          "PolarisLoggedOutDesktopWWWPostCommentsPaginationQuery",
+                          self.DOC_COMMENTS_PAGE,
+                          {"after": after, "first": 24, "media_id": pk})
+            if not d:
+                break
+            media = ((d.get("data") or {}).get("xig_polaris_media")) or {}
+            conn = media.get("comments_connection") or {}
+            edges = conn.get("edges") or []
+            if not edges:
+                break
+            for e in edges:
+                n = e.get("node") or {}
+                if n.get("pk") and n["pk"] not in seen:
+                    seen.add(n["pk"])
+                    comments.append(n)
+            pages += 1
+            cursor = (conn.get("page_info") or {}).get("end_cursor")
+            if not (conn.get("page_info") or {}).get("has_next_page"):
+                break
+            time.sleep(0.8)
+        return comments
 
     def profile_posts(self, username: str) -> Optional[dict]:
         """Post list beyond the first 12 via web_profile_info. Rate-gated by
@@ -588,16 +752,13 @@ class InstagramArchiver:
             is_private=False, biography=None))
 
         codes = list(prof["shortcodes"])
-        # try to extend the list past the first page (rate-gated; optional)
+        # extend past the first page via ProfilePostsTabContentQuery pagination
         if amount == 0 or amount > len(codes):
             progress(5, "Fetching full post list (guest pagination)\u2026")
-            ext = g.profile_posts(username)
-            if ext and ext.get("posts"):
-                seen = set(codes)
-                for p in ext["posts"]:
-                    if p["code"] not in seen:
-                        codes.append(p["code"])
-                        seen.add(p["code"])
+            try:
+                codes = g.all_shortcodes(username, prof, limit=amount or 0)
+            except Exception as e:
+                log.warning("guest post-list pagination failed: %s", e)
         if amount and amount > 0:
             codes = codes[:amount]
         if not codes:
@@ -620,6 +781,13 @@ class InstagramArchiver:
                 m = InstagramArchiver._WebMedia(d)
                 if activity:
                     activity(code, f"post {code}: media + comments")
+
+                # deep comment pagination via /api/graphql (all pages)
+                try:
+                    all_comments = g.post_comments(code, d)
+                    d["comments_page"] = all_comments
+                except Exception as e:
+                    log.warning("guest comment pagination %s failed: %s", code, e)
 
                 def tick(fetched, page=None):
                     if activity:
@@ -655,9 +823,8 @@ class InstagramArchiver:
                      (_utcnow(), source_id))
         conn.commit()
         skipped = stats["failed"]
-        note = " (guest: only the first page of comments per post)" if total else ""
         progress(100, f"Archived {total - skipped}/{total} posts for @{username}"
-                 + (f" ({skipped} skipped)" if skipped else "") + note)
+                 + (f" ({skipped} skipped)" if skipped else ""))
         return {"source_id": source_id, "posts": total - skipped,
                 "new_posts": stats["archived"], "new_comments": stats["new_comments"]}
 
