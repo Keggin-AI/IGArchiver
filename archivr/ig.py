@@ -49,14 +49,138 @@ REQUEST_TIMEOUT = 15
 
 # Guest requests carry no account, but the shared IP can still be rate-gated.
 # We got login-walled (is_from_rle) on 2026-09-12 after ~2.3k post fetches at
-# full tilt; the wall lifted after ~2h of quiet. Keep the floor high enough
-# that a full-page run stays polite: ~1s between guest HTTP calls process-wide.
-GUEST_PAGE_DELAY_FAST = 0.2    # seconds between pages when all is healthy
-GUEST_PAGE_DELAY_SLOW = 4.0    # seconds between pages after throttling
+# full tilt; the wall lifted after ~2h of quiet. Post-page pacing stays above
+# ~0.2s; comments have never been gated at any speed we've run, so they get
+# their own (near-free) pacer.
+GUEST_PAGE_DELAY_FAST = 0.2      # seconds between POST-PAGE requests when healthy
+GUEST_COMMENT_DELAY_FAST = 0.02  # seconds between COMMENT requests when healthy
+GUEST_PAGE_DELAY_SLOW = 4.0      # seconds between requests after throttling
+
+# Posts per page for the post-list walk. The browser sends 12; the endpoint
+# honors much larger pages. Tested ceiling: 750 OK, 1000+ hard-fails (HTTP
+# 500). 750 = the whole 2262-post list in ~3 requests. DO NOT go lower —
+# small pages mean many rapid requests, which is exactly what trips the
+# list route's rate limit (error 1675004).
+GUEST_LIST_PAGE_SIZE = 750
 
 # Guest archive workers. Each post = 1 page fetch + comment pagination, all
-# paced by the shared pacer, which self-throttles under the anonymous gate.
-GUEST_WORKERS = 6
+# paced by the shared pacers, which self-throttle under the anonymous gate.
+GUEST_WORKERS = 12
+
+# Runtime-tunable view of the constants above (adjusted via Settings →
+# Performance). keys map 1:1 to the module globals.
+_TUNING_KEYS = {
+    "list_page_size": "GUEST_LIST_PAGE_SIZE",
+    "post_delay": "GUEST_PAGE_DELAY_FAST",
+    "comment_delay": "GUEST_COMMENT_DELAY_FAST",
+    "backoff_delay": "GUEST_PAGE_DELAY_SLOW",
+    "workers": "GUEST_WORKERS",
+}
+
+TUNING_INFO = {
+    "list_page_size": {
+        "label": "Posts per list page",
+        "kind": "int", "min": 12, "max": 900,
+        "recommended": 750,
+        "desc": ("How many posts the post-list walk requests per GraphQL page. "
+                 "The full profile list costs ceil(posts / this) requests. "
+                 "IMPORTANT: do NOT move this lower — small pages mean many "
+                 "rapid requests, which trips Instagram's list rate limit "
+                 "(the archive then stops mid-walk). Higher than ~900 makes "
+                 "the request hard-fail (HTTP 500); the walk self-heals by "
+                 "halving, but you lose time. Recommended: 750."),
+    },
+    "post_delay": {
+        "label": "Post request delay (s)",
+        "kind": "float", "min": 0.0, "max": 10.0, "step": 0.05,
+        "recommended": 0.2,
+        "desc": ("Minimum gap between POST-PAGE requests (profile pages, post "
+                 "pages). This is the dial that influences Instagram's "
+                 "anonymous login-wall — the gate that blocks post fetching "
+                 "for hours. DO NOT move this much lower to avoid walls; if "
+                 "you get walled, only quiet time (or a new IP) lifts it. "
+                 "Recommended: 0.2s."),
+    },
+    "comment_delay": {
+        "label": "Comment request delay (s)",
+        "kind": "float", "min": 0.0, "max": 10.0, "step": 0.01,
+        "recommended": 0.02,
+        "desc": ("Minimum gap between COMMENT-page requests. Comments have "
+                 "never been rate-gated at any speed tested, so this can sit "
+                 "near zero for blazing comment walks. Instagram caps ~12–14 "
+                 "comments per page regardless of what we ask, so comment "
+                 "walks are many small requests — this dial mostly controls "
+                 "how fast mega-comment posts finish. Recommended: 0.02s."),
+    },
+    "backoff_delay": {
+        "label": "Backoff delay (s)",
+        "kind": "float", "min": 1.0, "max": 60.0, "step": 1.0,
+        "recommended": 4.0,
+        "desc": ("Ceiling the pacers back off to after any pushback (rate "
+                 "limit / error). Higher = more cautious recovery when "
+                 "Instagram pushes back mid-run. Recommended: 4s."),
+    },
+    "workers": {
+        "label": "Workers",
+        "kind": "int", "min": 1, "max": 32,
+        "recommended": 12,
+        "desc": ("Parallel archive workers. More workers = more posts archived "
+                 "simultaneously, but also higher aggregate request rate "
+                 "(workers ÷ delay), which is what can attract gates. 6 is "
+                 "polite; 12 is the tested sweet spot; beyond ~16 returns "
+                 "diminish. Applies to the NEXT archive job, not one already "
+                 "running. Recommended: 12."),
+    },
+}
+
+
+def get_tuning() -> dict:
+    """Current runtime tuning values (the live module globals)."""
+    return {k: globals()[g] for k, g in _TUNING_KEYS.items()}
+
+
+def _live_workers() -> int:
+    """Worker count for guest pools — reads the live GUEST_WORKERS global so
+    the Performance panel's setting applies to every archive/refresh path.
+    (MAX_WORKERS stays the cap for logged-in runs, which are not IP-gated.)"""
+    try:
+        w = int(globals().get("GUEST_WORKERS", 12))
+    except (TypeError, ValueError):
+        w = 12
+    return max(1, min(w, MAX_WORKERS))
+
+
+def set_tuning(**vals) -> dict:
+    """Apply validated tuning values to the live module globals + pacers.
+    Returns the resulting full tuning dict. Raises ValueError on bad input."""
+    clamped = {}
+    for key, val in vals.items():
+        if key not in _TUNING_KEYS or val is None:
+            continue
+        info = TUNING_INFO[key]
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"{info['label']}: not a number")
+        v = max(info["min"], min(info["max"], v))
+        if info["kind"] == "int":
+            v = int(round(v))
+        clamped[key] = v
+    if "list_page_size" in clamped:
+        globals()["GUEST_LIST_PAGE_SIZE"] = clamped["list_page_size"]
+    if "post_delay" in clamped:
+        globals()["GUEST_PAGE_DELAY_FAST"] = clamped["post_delay"]
+        _GUEST_PACER.set_fast(clamped["post_delay"])
+    if "comment_delay" in clamped:
+        globals()["GUEST_COMMENT_DELAY_FAST"] = clamped["comment_delay"]
+        _GUEST_COMMENT_PACER.set_fast(clamped["comment_delay"])
+    if "backoff_delay" in clamped:
+        globals()["GUEST_PAGE_DELAY_SLOW"] = clamped["backoff_delay"]
+        _GUEST_PACER.set_slow(clamped["backoff_delay"])
+        _GUEST_COMMENT_PACER.set_slow(clamped["backoff_delay"])
+    if "workers" in clamped:
+        globals()["GUEST_WORKERS"] = clamped["workers"]
+    return get_tuning()
 
 _tls = threading.local()
 
@@ -65,12 +189,26 @@ class AdaptivePacer:
     """Process-wide pacing for guest (IP-bound) requests. All worker threads
     share one pacer: it sleeps `delay` seconds between Instagram calls, where
     `delay` decays toward FAST while responses are clean and climbs toward
-    SLOW when Instagram pushes back (429 / rate-gate / error shells)."""
+    SLOW when Instagram pushes back (429 / rate-gate / error shells).
+    Two instances exist: one for POST requests (profile/post pages — the
+    traffic that can attract the login wall) and one for COMMENT requests
+    (never observed gated), so comments can run near-free."""
 
-    def __init__(self):
+    def __init__(self, fast: float, slow: float):
         self._lock = threading.Lock()
-        self._delay = GUEST_PAGE_DELAY_FAST
+        self._fast = fast
+        self._slow = slow
+        self._delay = fast
         self._last = 0.0
+
+    def set_fast(self, v: float) -> None:
+        with self._lock:
+            self._fast = max(0.0, float(v))
+            self._delay = min(self._delay, self._fast) if self._delay <= self._slow else self._fast
+
+    def set_slow(self, v: float) -> None:
+        with self._lock:
+            self._slow = max(0.1, float(v))
 
     def wait(self):
         """Sleep enough to respect the current delay since the last call."""
@@ -85,17 +223,18 @@ class AdaptivePacer:
     def success(self):
         """Clean response: decay delay toward FAST by 10%."""
         with self._lock:
-            self._delay = GUEST_PAGE_DELAY_FAST + (
-                self._delay - GUEST_PAGE_DELAY_FAST) * 0.9
+            self._delay = self._fast + (
+                self._delay - self._fast) * 0.9
 
     def throttle(self):
         """Pushback: jump delay toward SLOW by 25% per strike."""
         with self._lock:
-            self._delay = GUEST_PAGE_DELAY_SLOW - (
-                GUEST_PAGE_DELAY_SLOW - self._delay) * 0.75
+            self._delay = self._slow - (
+                self._slow - self._delay) * 0.75
 
 
-_GUEST_PACER = AdaptivePacer()
+_GUEST_PACER = AdaptivePacer(GUEST_PAGE_DELAY_FAST, GUEST_PAGE_DELAY_SLOW)
+_GUEST_COMMENT_PACER = AdaptivePacer(GUEST_COMMENT_DELAY_FAST, GUEST_PAGE_DELAY_SLOW)
 
 ProgressFn = Callable[[float, str], None]
 IsCancelledFn = Callable[[], bool]
@@ -341,10 +480,12 @@ class WebGuest:
     DOC_COMMENTS_PAGE = "27659279553772821"  # PostCommentsPaginationQuery
 
     def _gql(self, page_html: str, page_url: str, route: str,
-             friendly_name: str, doc_id: str, variables: dict) -> Optional[dict]:
+             friendly_name: str, doc_id: str, variables: dict,
+             pacer: Optional[AdaptivePacer] = None) -> Optional[dict]:
         """POST one page-fetch to /api/graphql exactly like the web app's
         Relay runtime (comet form params + browser headers). page_html is the
-        HTML the session loaded most recently (source of lsd/csrf/rev)."""
+        HTML the session loaded most recently (source of lsd/csrf/rev).
+        pacer picks the lane: the post pacer (default) or the comment pacer."""
         self._warm()
         csrf = self._s.cookies.get("csrftoken")
         lsd = re.search(r'"LSD",\[\],\{"token":"([^"]+)"', page_html)
@@ -367,7 +508,7 @@ class WebGuest:
             "variables": json.dumps(variables, separators=(",", ":")),
             "doc_id": doc_id,
         }
-        _GUEST_PACER.wait()
+        (pacer or _GUEST_PACER).wait()
         r = self._s.post(self.GRAPHQL_URL,
                          headers={"accept": "*/*",
                                   "content-type": "application/x-www-form-urlencoded",
@@ -381,19 +522,19 @@ class WebGuest:
                                   "x-ig-max-touch-points": "2"},
                          data=form, timeout=30)
         if r.status_code != 200:
-            _GUEST_PACER.throttle()
+            (pacer or _GUEST_PACER).throttle()
             return None
         try:
             d = r.json()
         except Exception:
-            _GUEST_PACER.throttle()
+            (pacer or _GUEST_PACER).throttle()
             return None
         # a null-lookup 200 can be the IP gate answering politely — treat it
         # like pushback so the pacer eases off instead of hammering the wall
         if isinstance(d, dict) and not d.get("data"):
-            _GUEST_PACER.throttle()
+            (pacer or _GUEST_PACER).throttle()
             return None
-        _GUEST_PACER.success()
+        (pacer or _GUEST_PACER).success()
         return d
 
     @staticmethod
@@ -440,14 +581,22 @@ class WebGuest:
             # A page fetch can fail transiently (rate gate / polite-null from
             # the IP gate) — retry a few times with long backoff before giving
             # up. A silent early break here meant the archive reported
-            # "Finished" with only part of the post list.
+            # "Finished" with only part of the post list. A hard 500 usually
+            # means the page size exceeds the endpoint ceiling — halve and
+            # retry so a future ceiling change self-heals instead of dying.
+            page_size = max(12, min(int(globals().get("GUEST_LIST_PAGE_SIZE", 750)), 900))
             for attempt in range(5):
                 if use_connection_query:
                     d = self._gql(html, f"https://www.instagram.com/{username}/",
                                   "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
                                   "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection",
                                   self.DOC_POSTS_CONNECTION_PAGE,
-                                  {"after": cursor, "first": 250, "id": conn_id})
+                                  {"after": cursor, "first": page_size, "id": conn_id})
+                    if not d and page_size > 12:
+                        # halve once per failed attempt; a 500 from an oversized
+                        # page is indistinguishable from other errors here, but
+                        # retrying smaller is always safe
+                        page_size = max(12, page_size // 2)
                 else:
                     d = self._gql(html, f"https://www.instagram.com/{username}/",
                                   "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
@@ -458,8 +607,9 @@ class WebGuest:
                 if d:
                     break
                 wait = 15.0 * (attempt + 1)
-                log.warning("post-list page failed (after=%s, attempt %d) — "
-                            "backing off %.0fs", cursor, attempt + 1, wait)
+                log.warning("post-list page failed (after=%s, attempt %d, "
+                            "page_size=%d) — backing off %.0fs",
+                            cursor, attempt + 1, page_size, wait)
                 time.sleep(wait)
             if not d:
                 failed_pages += 1
@@ -523,7 +673,8 @@ class WebGuest:
                           "comet.igweb.PolarisLoggedOutDesktopWWWPostRoute",
                           "PolarisLoggedOutDesktopWWWPostCommentsPaginationQuery",
                           self.DOC_COMMENTS_PAGE,
-                          {"after": after, "first": 24, "media_id": pk})
+                          {"after": after, "first": 24, "media_id": pk},
+                          pacer=_GUEST_COMMENT_PACER)
             if not d:
                 break
             media = ((d.get("data") or {}).get("xig_polaris_media")) or {}
@@ -1038,7 +1189,7 @@ class InstagramArchiver:
                 if activity:
                     activity(code, None)
 
-        with ThreadPoolExecutor(max_workers=min(GUEST_WORKERS, MAX_WORKERS)) as pool:
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
             futures = [pool.submit(work, c) for c in codes]
             for fut in as_completed(futures):
                 r = fut.result()
@@ -1178,7 +1329,7 @@ class InstagramArchiver:
 
                 return {"error": str(e)}
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
             futures = {pool.submit(work, m): m for m in medias}
             for fut in as_completed(futures):
                 res = fut.result()
@@ -1286,10 +1437,10 @@ class InstagramArchiver:
                 finally:
                     if activity:
                         activity(f"i{pk}", None)
-            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-                for m in pool.map(fetch_media, stale):
-                    if m is not None:
-                        medias.append(m)
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
+            for m in pool.map(fetch_media, stale):
+                if m is not None:
+                    medias.append(m)
             stats = self._archive_posts_parallel(
                 source_id, medias, progress, base=60.0, span=25.0,
                 label="Refreshing changed", activity=activity, cancel=cancel)
@@ -1343,7 +1494,7 @@ class InstagramArchiver:
                 log.warning("live counts %s failed: %s", pk, e)
                 return pk, None
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
             for pk, counts in pool.map(work, pks):
                 if counts is not None:
                     out[pk] = counts
@@ -1467,7 +1618,7 @@ class InstagramArchiver:
                 if activity:
                     activity(f"c{pk}", None)
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
             for n in pool.map(work, pks):
                 total_new += n
                 with lock:
@@ -1712,7 +1863,7 @@ class InstagramArchiver:
                 return False
 
         done = 0
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
             futures = [pool.submit(work, r) for r in rows_list]
             for fut in as_completed(futures):
                 if fut.result():

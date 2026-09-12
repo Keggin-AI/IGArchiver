@@ -229,6 +229,25 @@ def api_jobs():
     return jsonify({"jobs": jobs_mgr.list()})
 
 
+# ============================== performance tuning ==============================
+
+@app.get("/api/tuning")
+def api_tuning_get():
+    return jsonify({"tuning": ig.get_tuning(),
+                    "info": ig.TUNING_INFO})
+
+
+@app.post("/api/tuning")
+def api_tuning_set():
+    body = request.get_json(silent=True) or {}
+    vals = body.get("tuning") or {}
+    try:
+        tuning = ig.set_tuning(**vals)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"tuning": tuning})
+
+
 # ============================== archive data ==============================
 
 @app.get("/api/sources")

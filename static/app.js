@@ -192,6 +192,87 @@ $("#fbTokenForm").addEventListener("submit", async (e) => {
   }
 });
 
+// ---------- performance tuning panel ----------
+let tuning = { values: {}, info: {} };
+
+function tuningLabel(key, info) {
+  return `<span class="tuning-label">${esc(info.label)}
+    <span class="info" tabindex="0" data-tip="${esc(info.desc)} Recommended: ${esc(String(info.recommended))}">ⓘ</span>
+    </span>`;
+}
+
+function renderTuning() {
+  const panel = $("#tuningPanel");
+  panel.innerHTML = "";
+  for (const [key, info] of Object.entries(tuning.info)) {
+    const raw = tuning.values[key];
+    const val = info.kind === "int" ? parseInt(raw, 10) : parseFloat(Number(raw).toFixed(3));
+    const row = document.createElement("div");
+    row.className = "tuning-row";
+    const step = info.step || (info.kind === "int" ? 1 : 0.05);
+    row.innerHTML = `
+      ${tuningLabel(key, info)}
+      <input type="number" id="tune_${key}" value="${esc(String(val))}"
+             min="${info.min}" max="${info.max}" step="${step}">
+      <span class="tuning-rec">rec: ${esc(String(info.recommended))}</span>
+    `;
+    panel.appendChild(row);
+  }
+  panel.querySelectorAll("input").forEach((inp) =>
+    inp.addEventListener("input", () => markTuningDirty()));
+}
+
+function markTuningDirty() {
+  $("#tuningSave").disabled = false;
+  $("#tuningStatus").textContent = "";
+}
+
+async function loadTuning() {
+  try {
+    const d = await api("/api/tuning");
+    tuning = { values: d.tuning, info: d.info };
+    renderTuning();
+  } catch (err) {
+    console.error("tuning load failed", err);
+  }
+}
+
+$("#tuningSave").addEventListener("click", async () => {
+  const vals = {};
+  for (const key of Object.keys(tuning.info)) {
+    const raw = $("#tune_" + key).value.trim();
+    if (raw === "") continue;
+    vals[key] = parseFloat(raw);
+    if (isNaN(vals[key])) { toast(tuning.info[key].label + ": not a number", true); return; }
+  }
+  const btn = $("#tuningSave");
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    const d = await api("/api/tuning", {
+      method: "POST",
+      body: JSON.stringify({ tuning: vals }),
+    });
+    tuning.values = d.tuning;
+    renderTuning();
+    $("#tuningStatus").textContent = "Saved — applies to the next job.";
+    toast("Performance settings saved");
+  } catch (err) {
+    toast(err.message, true);
+    btn.disabled = false;
+  } finally {
+    btn.textContent = "Save";
+  }
+});
+
+$("#tuningReset").addEventListener("click", () => {
+  for (const [key, info] of Object.entries(tuning.info)) {
+    const inp = $("#tune_" + key);
+    if (inp) inp.value = info.recommended;
+  }
+  markTuningDirty();
+});
+
 // ---------- archive + jobs ----------
 $("#archiveForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -985,3 +1066,4 @@ document.addEventListener("keydown", (e) => {
 // ---------- boot ----------
 loadStatus();
 loadSources();
+loadTuning();
