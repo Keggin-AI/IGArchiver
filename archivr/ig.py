@@ -248,6 +248,15 @@ class WebGuest:
 
         _find_post_node(blob)
         node = tops[0] if tops else m
+        # tagged users: usually node.usertags.in (list of {user, x, y});
+        # tolerate the alternate shape usertags -> in/user
+        tags_in = ((m.get("usertags") or {}).get("in")
+                   or (node.get("usertags") or {}).get("in") or [])
+        usertags = []
+        for t in tags_in:
+            if isinstance(t, dict) and isinstance(t.get("user"), dict):
+                usertags.append({"user": t.get("user"),
+                                 "x": t.get("x"), "y": t.get("y")})
         # normalize: album children live in carousel_media
         kids = m.get("carousel_media") or []
         out = {
@@ -270,6 +279,7 @@ class WebGuest:
             "comments_page": [e.get("node") or {}
                               for e in ((node.get("comments_connection") or {}).get("edges")) or []],
             "comments_cursor": ((node.get("comments_connection") or {}).get("page_info") or {}).get("end_cursor"),
+            "usertags": usertags,
         }
         return out
 
@@ -369,19 +379,24 @@ class WebGuest:
             codes = codes[:limit]
         return codes
 
-    def post_comments(self, shortcode: str, post: dict,
-                      max_pages: int = 0) -> list:
-        """ALL comments of a public post: the page-embedded first batch plus
-        PostCommentsPaginationQuery pages (wrapped cursor). max_pages 0 = all."""
-        comments = list(post.get("comments_page") or [])
+    def _comment_pages(self, shortcode: str, post: dict,
+                       max_pages: int = 0):
+        """Yield comment batches: the page-embedded first batch, then
+        PostCommentsPaginationQuery pages (wrapped cursor). max_pages 0 = all.
+        Generator so callers can upsert/tick per page instead of waiting for
+        the whole walk (deep posts can take minutes)."""
+        first = list(post.get("comments_page") or [])
+        if first:
+            yield first
         cursor = post.get("comments_cursor")
         pk = str(post["pk"])
         pages = 0
-        seen = {c.get("pk") for c in comments if isinstance(c, dict)}
+        seen = {c.get("pk") for c in first if isinstance(c, dict)}
+        html = (getattr(self, "_last_post_html", "")
+                or '{"client_revision":1047337441}')
         while cursor and (max_pages == 0 or pages < max_pages):
             # the GraphQL form needs the page's LSD token — reuse the HTML the
             # session fetched for this post (stored by post())
-            html = getattr(self, "_last_post_html", "") or '{"client_revision":1047337441}'
             # page-embedded cursors are raw server cursors; API-returned ones
             # arrive already JSON-wrapped — pass through whatever we got
             after = cursor if cursor.startswith("{") else self._wrap_cursor(cursor)
@@ -397,17 +412,27 @@ class WebGuest:
             edges = conn.get("edges") or []
             if not edges:
                 break
+            batch = []
             for e in edges:
                 n = e.get("node") or {}
                 if n.get("pk") and n["pk"] not in seen:
                     seen.add(n["pk"])
-                    comments.append(n)
+                    batch.append(n)
+            if batch:
+                yield batch
             pages += 1
             cursor = (conn.get("page_info") or {}).get("end_cursor")
             if not (conn.get("page_info") or {}).get("has_next_page"):
                 break
             time.sleep(0.8)
-        return comments
+
+    def post_comments(self, shortcode: str, post: dict,
+                      max_pages: int = 0) -> list:
+        """ALL comments of a public post as one list (see _comment_pages)."""
+        out = []
+        for batch in self._comment_pages(shortcode, post, max_pages):
+            out.extend(batch)
+        return out
 
     def profile_posts(self, username: str) -> Optional[dict]:
         """Post list beyond the first 12 via web_profile_info. Rate-gated by
@@ -540,6 +565,63 @@ class InstagramArchiver:
         c.delay_range = [1, 3]
         c.request_timeout = REQUEST_TIMEOUT
         return c
+
+    def _thread_guest(self) -> WebGuest:
+        """A WebGuest per worker thread. WebGuest wraps a curl_cffi session
+        with per-request cookie state, so concurrent jobs must not share one
+        instance (same reason _thread_client exists for the session path)."""
+        g = getattr(_tls, "guest", None)
+        if g is None:
+            g = WebGuest()
+            _tls.guest = g
+        return g
+
+    def _guest_post(self, pk: str, progress=None) -> Optional[dict]:
+        """Full media dict for one archived post via the guest web path.
+        Resolves the shortcode from the DB (the web needs the code, not the
+        numeric pk), then fetches the public post page.
+        Returns a _WebMedia, or None when the post is gone/private."""
+        shortcode = self._shortcode_of(f"ig:{pk}")
+        if not shortcode:
+            return None
+        g = self._thread_guest()
+        d = g.post(shortcode)
+        if d is None:
+            return None
+        return InstagramArchiver._WebMedia(d)
+
+    def _guest_comment_sweep(self, pk: str, tick=None,
+                             cancel: IsCancelledFn = NO_CANCEL) -> int:
+        """Upsert every public comment of one post via the guest web path.
+        Returns how many comments were new."""
+        shortcode = self._shortcode_of(f"ig:{pk}")
+        if not shortcode:
+            return 0
+        g = self._thread_guest()
+        d = g.post(shortcode)
+        if d is None:
+            return 0
+        comments = d.get("comments_page") or []
+        fetched = len(comments)
+        try:
+            # upsert + tick PER PAGE so the watchdog sees steady progress on
+            # deep walks (a 5.8k-comment post takes minutes of pagination)
+            new_count = 0
+            for batch in g._comment_pages(shortcode, d):
+                new_count += self._upsert_raw_comments("ig:", pk, batch)
+                fetched += len(batch)
+                if tick:
+                    tick(fetched, fetched // 24 + 1)
+            if not new_count and comments:
+                # ensure the embedded first page is persisted even when the
+                # walk found nothing new
+                new_count = self._upsert_raw_comments("ig:", pk, comments)
+            return new_count
+        except Exception as e:
+            log.warning("guest comment pagination %s failed: %s", pk, e)
+        if tick:
+            tick(fetched, 1)
+        return self._upsert_raw_comments("ig:", pk, comments)
 
     def _pick_client(self, guest: bool) -> Client:
         if not guest and self.is_logged_in():
@@ -722,7 +804,13 @@ class InstagramArchiver:
             self.is_video = self.media_type == VIDEO
             self.thumbnail_url = d.get("image_url")
             self.video_url = d.get("video_url")
-            self.usertags = []
+            # tagged users from the public post payload (user.tags on the node)
+            from types import SimpleNamespace
+            self.usertags = [SimpleNamespace(user=SimpleNamespace(
+                                 username=(t.get("user") or {}).get("username"),
+                                 full_name=(t.get("user") or {}).get("full_name")),
+                             x=t.get("x"), y=t.get("y"))
+                             for t in (d.get("usertags") or [])]
             self.mentions = []
             self.resources = []
             for i, k in enumerate(d.get("carousel") or []):
@@ -846,14 +934,36 @@ class InstagramArchiver:
                     "Instagram session expired. Open Settings and log in again."
                 ) from e
         else:
-            cl = self._guest_client()
+            cl = None  # guest path below — no private-API client at all
         self._active = cl
 
-        progress(5, f"Fetching post {pk}\u2026")
-        try:
-            m = cl.media_info(int(pk))
-        except Exception as e:
-            raise IgError(f"Could not fetch post {pk}: {e}") from e
+        m = None
+        if cl is not None:
+            progress(5, f"Fetching post {pk}\u2026")
+            try:
+                m = cl.media_info(int(pk))
+            except Exception as e:
+                log.warning("media_info %s failed (%s) — trying guest path", pk, e)
+                m = None
+        if m is None:
+            # Guest/web path: fetch the public post page (no login).
+            progress(5, f"Fetching post {pk} (guest/web)\u2026")
+            shortcode = self._shortcode_of(f"ig:{pk}")
+            if not shortcode:
+                raise IgError(f"No archived permalink for post {pk}")
+            g = self._thread_guest()
+            d = g.post(shortcode)
+            if d is None:
+                raise IgError(f"Could not fetch post {pk} (private or deleted?)")
+            # deep comment pagination via /api/graphql (all pages)
+            try:
+                d["comments_page"] = g.post_comments(shortcode, d)
+            except Exception as e:
+                log.warning("guest comment pagination %s failed: %s", pk, e)
+            m = InstagramArchiver._WebMedia(d)
+            guest_comments = d.get("comments_page") or []
+        else:
+            guest_comments = None
 
         def tick(fetched, page=None):
             if activity:
@@ -863,7 +973,8 @@ class InstagramArchiver:
 
         progress(30, f"Archiving post {pk} (media + comments)\u2026")
         self._archive_post(source_id, m, download=True, client=cl,
-                           cancel=cancel, tick=tick)
+                           cancel=cancel, tick=tick,
+                           guest_comments=guest_comments)
         conn.execute(
             "UPDATE sources SET last_refreshed = ? WHERE id = ?",
             (_utcnow(), source_id),
@@ -948,12 +1059,10 @@ class InstagramArchiver:
             cl = self.client
             try:
                 cl.account_info()
-            except LoginRequired as e:
-                raise IgError(
-                    "Instagram session expired. Open Settings and log in again."
-                ) from e
+            except LoginRequired:
+                cl = None  # session expired — degrade to guest, don't fail
         else:
-            cl = self._guest_client()
+            cl = None
         self._active = cl
 
         # All archived posts — refresh covers everything, not a fixed window.
@@ -1013,9 +1122,11 @@ class InstagramArchiver:
             def fetch_media(pk):
                 if activity:
                     activity(f"i{pk}", f"post {pk}: fetching info")
-                wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+                wcl = self._thread_client() if self.is_logged_in() else None
                 try:
-                    return wcl.media_info(int(pk))
+                    if wcl is not None:
+                        return wcl.media_info(int(pk))
+                    return self._guest_post(pk)
                 except Exception as e:
                     log.warning("media_info %s failed: %s", pk, e)
                     return None
@@ -1061,14 +1172,20 @@ class InstagramArchiver:
         lock = threading.Lock()
 
         def work(pk):
-            # Counts stay on the authenticated session (cheap, low-risk calls);
-            # only bulk MEDIA downloads go through the unauthenticated embed path.
-            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            # Counts stay on the authenticated session when available (cheap,
+            # low-risk calls); logged out we read them off the public post page.
+            wcl = self._thread_client() if self.is_logged_in() else None
             try:
-                m = wcl.media_info(int(pk))
-                self._backfill_poster(pk, m)
-                return pk, {"like_count": _a(m, "like_count"),
-                            "comment_count": _a(m, "comment_count")}
+                if wcl is not None:
+                    m = wcl.media_info(int(pk))
+                    self._backfill_poster(pk, m)
+                    return pk, {"like_count": _a(m, "like_count"),
+                                "comment_count": _a(m, "comment_count")}
+                gm = self._guest_post(pk)
+                if gm is None:
+                    return pk, None
+                return pk, {"like_count": _a(gm, "like_count"),
+                            "comment_count": _a(gm, "comment_count")}
             except Exception as e:
                 log.warning("live counts %s failed: %s", pk, e)
                 return pk, None
@@ -1173,15 +1290,19 @@ class InstagramArchiver:
             _check_cancel(cancel)
             if activity:
                 activity(f"c{pk}", f"post {pk}: comments")
-            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            wcl = self._thread_client() if self.is_logged_in() else None
             try:
                 def tick(fetched, page=None):
                     if activity:
                         msg = (f"post {pk}: {fetched} comments fetched"
                                + (f" (page {page})" if page else ""))
                         activity(f"c{pk}", msg)
-                return self._refresh_post_comments("ig:", pk, client=wcl,
-                                                   cancel=cancel, tick=tick)
+                if wcl is not None:
+                    return self._refresh_post_comments("ig:", pk, client=wcl,
+                                                       cancel=cancel, tick=tick)
+                # Guest sweep: full comment pagination from the public post
+                # page (first page embedded, rest via /api/graphql).
+                return self._guest_comment_sweep(pk, tick=tick, cancel=cancel)
             except JobCancelled:
                 raise
             except Exception as e:
@@ -1322,6 +1443,11 @@ class InstagramArchiver:
                                                      guest_comments)
             if tick:
                 tick(len(guest_comments), 1)
+        elif client is None:
+            # logged out (or session expired): sweep comments through the
+            # guest web path — the private-API sweep cannot run anonymously.
+            new_comments = self._guest_comment_sweep(m.pk, tick=tick,
+                                                     cancel=cancel)
         else:
             new_comments = self._refresh_post_comments(source_id, m.pk,
                                                        client=client,
@@ -1405,16 +1531,23 @@ class InstagramArchiver:
         def work(r):
             post_id = r["post_id"]
             pk = int(post_id.split(":", 1)[1])
-            wcl = self._thread_client() if self.is_logged_in() else self._guest_client()
+            wcl = self._thread_client() if self.is_logged_in() else None
             try:
-                try:
-                    m = wcl.media_info(pk)
-                except Exception:
-                    # session path failed (private flag / rate limit) — try the
-                    # unauthenticated embed endpoint before giving up
+                m = None
+                if wcl is not None:
+                    try:
+                        m = wcl.media_info(pk)
+                    except Exception:
+                        m = None
+                if m is None:
+                    # guest/web path (or session failed): public post page
+                    # carries fresh URLs with no login
+                    m = self._guest_post(str(pk))
+                if m is None:
+                    # last resort: unauthenticated embed endpoint
                     m = self._embed_as_media(pk)
-                    if m is None:
-                        raise
+                if m is None:
+                    raise IgError("no source for media")
                 files = self._download_media(source_id, post_id, m, client=wcl)
                 db.replace_media(self._conn(), post_id, files)
                 return True
