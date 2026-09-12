@@ -43,12 +43,54 @@ log = logging.getLogger("igarchive")
 # 10-15 posts in flight is aggressive but tolerated for read-only endpoints.
 MAX_WORKERS = 12
 
-# instagrapi's default HTTP timeout is 1 SECOND with silent internal retries,
-# which lets a dropped connection hang a worker for many minutes without ever
-# raising. Give requests a real timeout so failures surface and unwind.
+# instagrapi's default HTTP timeout is 1 second with silent internal
+# retries; give requests a real timeout so failures surface and unwind.
 REQUEST_TIMEOUT = 15
 
+# Guest requests carry no account, but the shared IP can still be rate-gated.
+# The old fixed 0.8s/page sleep would serialize a 240-page walk over 3+
+# minutes; we go as fast as the IP allows and back off on pushback instead.
+GUEST_PAGE_DELAY_FAST = 0.15   # seconds between pages when all is healthy
+GUEST_PAGE_DELAY_SLOW = 2.0    # seconds between pages after throttling
+
 _tls = threading.local()
+
+
+class AdaptivePacer:
+    """Process-wide pacing for guest (IP-bound) requests. All worker threads
+    share one pacer: it sleeps `delay` seconds between Instagram calls, where
+    `delay` decays toward FAST while responses are clean and climbs toward
+    SLOW when Instagram pushes back (429 / rate-gate / error shells)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._delay = GUEST_PAGE_DELAY_FAST
+        self._last = 0.0
+
+    def wait(self):
+        """Sleep enough to respect the current delay since the last call."""
+        with self._lock:
+            now = time.monotonic()
+            delta = now - self._last
+            sleep = self._delay - delta
+            self._last = now + max(0.0, sleep)
+        if sleep > 0:
+            time.sleep(sleep)
+
+    def success(self):
+        """Clean response: decay delay toward FAST by 10%."""
+        with self._lock:
+            self._delay = GUEST_PAGE_DELAY_FAST + (
+                self._delay - GUEST_PAGE_DELAY_FAST) * 0.9
+
+    def throttle(self):
+        """Pushback: jump delay toward SLOW by 25% per strike."""
+        with self._lock:
+            self._delay = GUEST_PAGE_DELAY_SLOW - (
+                GUEST_PAGE_DELAY_SLOW - self._delay) * 0.75
+
+
+_GUEST_PACER = AdaptivePacer()
 
 ProgressFn = Callable[[float, str], None]
 IsCancelledFn = Callable[[], bool]
@@ -114,9 +156,12 @@ class WebGuest:
                    "Upgrade-Insecure-Requests": "1"}
         if referer:
             headers["Referer"] = referer
+        _GUEST_PACER.wait()
         r = self._s.get(url, headers=headers, timeout=30)
         if r.status_code != 200:
+            _GUEST_PACER.throttle()
             raise IgError(f"Instagram returned HTTP {r.status_code} for {url}")
+        _GUEST_PACER.success()
         return r.text
 
     @staticmethod
@@ -316,6 +361,7 @@ class WebGuest:
             "variables": json.dumps(variables, separators=(",", ":")),
             "doc_id": doc_id,
         }
+        _GUEST_PACER.wait()
         r = self._s.post(self.GRAPHQL_URL,
                          headers={"accept": "*/*",
                                   "content-type": "application/x-www-form-urlencoded",
@@ -329,11 +375,20 @@ class WebGuest:
                                   "x-ig-max-touch-points": "2"},
                          data=form, timeout=30)
         if r.status_code != 200:
+            _GUEST_PACER.throttle()
             return None
         try:
-            return r.json()
+            d = r.json()
         except Exception:
+            _GUEST_PACER.throttle()
             return None
+        # a null-lookup 200 can be the IP gate answering politely — treat it
+        # like pushback so the pacer eases off instead of hammering the wall
+        if isinstance(d, dict) and not d.get("data"):
+            _GUEST_PACER.throttle()
+            return None
+        _GUEST_PACER.success()
+        return d
 
     @staticmethod
     def _wrap_cursor(cursor: str) -> str:
@@ -374,7 +429,6 @@ class WebGuest:
             cursor = pi.get("end_cursor")
             if not (pi.get("has_next_page") and cursor):
                 break
-            time.sleep(1.0)
         if limit and len(codes) > limit:
             codes = codes[:limit]
         return codes
@@ -424,7 +478,6 @@ class WebGuest:
             cursor = (conn.get("page_info") or {}).get("end_cursor")
             if not (conn.get("page_info") or {}).get("has_next_page"):
                 break
-            time.sleep(0.8)
 
     def post_comments(self, shortcode: str, post: dict,
                       max_pages: int = 0) -> list:
