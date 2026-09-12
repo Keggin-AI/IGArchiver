@@ -226,7 +226,7 @@ class FacebookArchiver:
             if activity:
                 activity("_all", None)
 
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
                      (_utcnow(), source_id))
         conn.commit()
@@ -238,7 +238,7 @@ class FacebookArchiver:
                      activity: Optional[ActivityFn] = None,
                      cancel: IsCancelledFn = NO_CANCEL,
                      only=None, exclude=None) -> dict:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "facebook":
             raise FbError("Source not found")
@@ -328,7 +328,7 @@ class FacebookArchiver:
                      activity: Optional[ActivityFn] = None,
                      cancel: IsCancelledFn = NO_CANCEL) -> dict:
         """Refresh one Facebook post (counts, media, comments)."""
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "facebook":
             raise FbError("Source not found")
@@ -392,7 +392,7 @@ class FacebookArchiver:
         return out[:amount] if amount > 0 else out
 
     def _save_source(self, source_id: str, info: dict, token: str) -> None:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         pic_url = (info.get("picture") or {}).get("data", {}).get("url")
         pic_path = pic_hash = None
         if pic_url:
@@ -420,7 +420,7 @@ class FacebookArchiver:
         })
 
     def _archive_post(self, source_id: str, p: dict, token: str, download: bool) -> None:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         post_id = f"fb:{p['id']}"
 
         like_count = None
@@ -472,7 +472,7 @@ class FacebookArchiver:
 
         if download and (not have_any or not have_all):
             try:
-                files = self._collect_media(post_id, p, token)
+                files = self._collect_media(source_id, post_id, p, token)
                 db.replace_media(conn, post_id, files)
             except Exception as e:
                 import logging
@@ -492,7 +492,7 @@ class FacebookArchiver:
                    "animated_image_autoplay": "video", "cover_photo": "image"}
         return mapping.get(t, t)
 
-    def _collect_media(self, post_id: str, p: dict, token: str) -> list:
+    def _collect_media(self, source_id: str, post_id: str, p: dict, token: str) -> list:
         """Resolve attachment media URLs (images/videos) and download them."""
         urls: List[tuple] = []  # (kind, url)
         atts = (p.get("attachments") or {}).get("data") or []
@@ -516,7 +516,7 @@ class FacebookArchiver:
             sha = size = None
             try:
                 local, sha, size = self._download_url(url, token,
-                    os.path.join(self.media_dir, _safe_dir(post_id)), f"item{i + 1}",
+                    os.path.join(self.media_dir, _safe_dir(source_id), _safe_dir(post_id)), f"item{i + 1}",
                     kind)
             except Exception:
                 local, sha, size = None, None, None
@@ -558,7 +558,7 @@ class FacebookArchiver:
     def _redownload_cleared(self, source_id: str, token: str, progress: ProgressFn,
                             base: float, total: float) -> int:
         """Re-fetch media for posts whose files failed integrity checks."""
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         rows = conn.execute(
             """SELECT DISTINCT mf.post_id, p.external_id FROM media_files mf
                JOIN posts p ON p.id = mf.post_id
@@ -577,7 +577,7 @@ class FacebookArchiver:
                               "attachments{media_type,media{image{src},source},"
                               "subattachments{media_type,media{image{src},source}}}"},
                     token)
-                files = self._collect_media(post_id, p, token)
+                files = self._collect_media(source_id, post_id, p, token)
                 db.replace_media(conn, post_id, files)
                 fixed += 1
             except Exception as e:
@@ -588,7 +588,7 @@ class FacebookArchiver:
 
     def _refresh_post_comments(self, source_id: str, post_external_id: str,
                                token: str, max_pages: int = 100) -> int:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         post_id = f"fb:{post_external_id}"
         new_count = 0
 

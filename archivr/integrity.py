@@ -29,8 +29,7 @@ VERIFY_SQL = """
 SELECT mf.id, mf.post_id, mf.local_path, mf.sha256, mf.verified_at
 FROM media_files mf
 JOIN posts p ON p.id = mf.post_id
-WHERE p.source_id = ?
-  AND mf.local_path IS NOT NULL
+WHERE mf.local_path IS NOT NULL
 """
 
 
@@ -74,10 +73,12 @@ def _check_file(data_dir: str, local_path: str, stored_hash: str):
 
 def verify_source(conn: sqlite3.Connection, data_dir: str, source_id: str,
                   progress=None, total_steps: float = 0.0, base: float = 0.0):
-    """Re-hash every local media file of a source. Returns
-    (ok_count, repaired_count) — repaired means missing/corrupt rows whose
-    local_path was cleared so the next archive pass re-downloads them."""
-    rows = conn.execute(VERIFY_SQL, (source_id,)).fetchall()
+    """Re-hash every local media file of a source. `conn` must be the
+    source's own DB connection (per-source databases hold only that source's
+    rows). Returns (ok_count, repaired_count) — repaired means missing/corrupt
+    rows whose local_path was cleared so the next archive pass re-downloads
+    them."""
+    rows = conn.execute(VERIFY_SQL).fetchall()
     ok = repaired = 0
     if rows and all(_verified_recently(r["verified_at"]) for r in rows):
         # everything verified inside the recheck window — nothing to do

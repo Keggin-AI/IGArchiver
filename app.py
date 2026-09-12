@@ -22,6 +22,13 @@ MEDIA_DIR = os.path.join(DATA_DIR, "media")
 app = Flask(__name__, static_folder=None)
 
 jobs_mgr = jobs.JobManager()
+
+# One SQLite file per archived source (data/db/index.db + data/db/<id>.db);
+# legacy single archive.db is migrated automatically on first connect.
+_migration_note = db.migrate_legacy_if_needed(DATA_DIR)
+if _migration_note:
+    print(_migration_note)
+
 ig_archiver = ig.InstagramArchiver(DATA_DIR)
 fb_archiver = fb.FacebookArchiver(DATA_DIR)
 
@@ -142,7 +149,7 @@ def api_archive():
 def api_refresh():
     body = request.get_json(silent=True) or {}
     source_id = (body.get("source_id") or "").strip()
-    conn = db.get_conn(DATA_DIR)
+    conn = db.get_conn(DATA_DIR, None)
     source = db.get_source(conn, source_id)
     if source is None:
         return jsonify({"error": "Source not found"}), 404
@@ -186,12 +193,18 @@ def api_job_cancel(jid):
 @app.post("/api/posts/<post_id>/refresh")
 def api_post_refresh(post_id):
     """Refresh a single post: counts, media, comments."""
-    conn = db.get_conn(DATA_DIR)
-    row = conn.execute(
-        """SELECT p.id, p.source_id, s.platform FROM posts p
-           JOIN sources s ON s.id = p.source_id WHERE p.id = ?""",
-        (post_id,),
-    ).fetchone()
+    # Post ids are platform-prefixed; map to its owner source via the index,
+    # then let the archiver work inside that source's own DB.
+    row = None
+    for s in db.list_sources(DATA_DIR):
+        sconn = db.get_conn(DATA_DIR, s["id"])
+        r = sconn.execute(
+            "SELECT id, source_id FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if r is not None:
+            row = {"id": r["id"], "source_id": r["source_id"],
+                   "platform": s["platform"]}
+            break
     if row is None:
         return jsonify({"error": "Post not found"}), 404
 
@@ -220,15 +233,22 @@ def api_jobs():
 
 @app.get("/api/sources")
 def api_sources():
-    conn = db.get_conn(DATA_DIR)
-    rows = conn.execute(
-        """SELECT s.*,
-                  (SELECT COUNT(*) FROM posts p WHERE p.source_id = s.id) AS post_count,
-                  (SELECT COUNT(*) FROM comments c JOIN posts p ON p.id = c.post_id
-                    WHERE p.source_id = s.id) AS comment_count
-           FROM sources s ORDER BY s.created_at DESC"""
-    ).fetchall()
-    return jsonify({"sources": [_row(r) for r in rows]})
+    iconn = db.get_conn(DATA_DIR, None)
+    rows = iconn.execute(
+        "SELECT * FROM sources ORDER BY created_at DESC").fetchall()
+    out = []
+    for s in rows:
+        d = _row(s)
+        sconn = db.get_conn(DATA_DIR, s["id"])
+        d["post_count"] = sconn.execute(
+            "SELECT COUNT(*) FROM posts WHERE source_id = ?", (s["id"],)
+        ).fetchone()[0]
+        d["comment_count"] = sconn.execute(
+            """SELECT COUNT(*) FROM comments c JOIN posts p ON p.id = c.post_id
+               WHERE p.source_id = ?""", (s["id"],)
+        ).fetchone()[0]
+        out.append(d)
+    return jsonify({"sources": out})
 
 
 @app.get("/api/tags")
@@ -240,7 +260,7 @@ def api_tags():
     source_id = request.args.get("source", "")
     if not source_id:
         return jsonify({"error": "source is required"}), 400
-    conn = db.get_conn(DATA_DIR)
+    conn = db.get_conn(DATA_DIR, source_id)
     counts: dict = {}
     for (tags_json,) in conn.execute(
             "SELECT tags FROM posts WHERE source_id = ?", (source_id,)):
@@ -272,7 +292,7 @@ def api_posts():
     source_id = request.args.get("source", "")
     if not source_id:
         return jsonify({"error": "source is required"}), 400
-    conn = db.get_conn(DATA_DIR)
+    conn = db.get_conn(DATA_DIR, source_id)
     offset = int(request.args.get("offset", 0))
     limit = min(int(request.args.get("limit", POSTS_PER_PAGE)), 200)
     # sort: date (newest/oldest, default), or engagement (likes/comments),
@@ -380,45 +400,88 @@ def api_comment_search():
     limit = min(int(request.args.get("limit", 50)), 200)
     if not q:
         return jsonify({"comments": [], "total": 0})
-    conn = db.get_conn(DATA_DIR)
     if by == "username":
         where, param = "LOWER(c.author_username) LIKE ?", f"%{q.lower()}%"
     else:
         where, param = "LOWER(c.text) LIKE ?", f"%{q.lower()}%"
-    source_clause = "AND p.source_id = ?" if source else ""
-    base_params: list = [param] + ([source] if source else [])
-    rows = conn.execute(
-        f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
-                   p.caption AS post_caption, s.username AS source_username,
-                   s.name AS source_name
-            FROM comments c
-            JOIN posts p ON p.id = c.post_id
-            JOIN sources s ON s.id = p.source_id
-            WHERE {where} {source_clause}
-            ORDER BY c.created_at DESC
-            LIMIT ? OFFSET ?""",
-        base_params + [limit, offset],
-    ).fetchall()
-    total = conn.execute(
-        f"""SELECT COUNT(*) AS n FROM comments c
-            JOIN posts p ON p.id = c.post_id
-            WHERE {where} {source_clause}""",
-        base_params,
-    ).fetchone()["n"]
+
+    def _search_conn(sid):
+        return db.get_conn(DATA_DIR, sid) if sid else None
+
+    if source:
+        # single-source search runs inside that source's own DB
+        conn = _search_conn(source)
+        rows = conn.execute(
+            f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
+                       p.caption AS post_caption, s.username AS source_username,
+                       s.name AS source_name
+                FROM comments c
+                JOIN posts p ON p.id = c.post_id
+                JOIN sources s ON s.id = p.source_id
+                WHERE {where}
+                ORDER BY c.created_at DESC
+                LIMIT ? OFFSET ?""",
+            [param, limit, offset],
+        ).fetchall()
+        total = conn.execute(
+            f"""SELECT COUNT(*) AS n FROM comments c
+                JOIN posts p ON p.id = c.post_id
+                WHERE {where}""",
+            (param,),
+        ).fetchone()["n"]
+    else:
+        # global search: query every source DB and merge results
+        hits = []
+        total = 0
+        for s in db.list_sources(DATA_DIR):
+            sconn = _search_conn(s["id"])
+            total += sconn.execute(
+                f"""SELECT COUNT(*) AS n FROM comments c
+                    JOIN posts p ON p.id = c.post_id
+                    WHERE {where}""",
+                (param,),
+            ).fetchone()["n"]
+            for r in sconn.execute(
+                f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
+                           p.caption AS post_caption, s.username AS source_username,
+                           s.name AS source_name
+                    FROM comments c
+                    JOIN posts p ON p.id = c.post_id
+                    JOIN sources s ON s.id = p.source_id
+                    WHERE {where}
+                    ORDER BY c.created_at DESC LIMIT ?""",
+                (param, offset + limit),  # over-fetch per source, merge below
+            ).fetchall():
+                hits.append(r)
+        hits.sort(key=lambda r: r["created_at"] or "", reverse=True)
+        rows = hits[offset:offset + limit]
     return jsonify({"comments": [_row(r) for r in rows], "total": total})
 
 
 @app.get("/api/posts/<post_id>")
 def api_post(post_id):
-    conn = db.get_conn(DATA_DIR)
-    row = conn.execute(
-        """SELECT p.*, s.name AS source_name, s.username AS source_username,
-                  s.platform AS source_platform
-           FROM posts p JOIN sources s ON s.id = p.source_id WHERE p.id = ?""",
-        (post_id,),
-    ).fetchone()
-    if row is None:
+    # Post ids are globally unique (platform-prefixed), but each source's DB
+    # only knows its own posts — so scan per-source DBs for the owner, then
+    # serve everything from that source's own DB file.
+    owner = None
+    for s in db.list_sources(DATA_DIR):
+        sconn = db.get_conn(DATA_DIR, s["id"])
+        r = sconn.execute(
+            "SELECT source_id FROM posts WHERE id = ?", (post_id,)
+        ).fetchone()
+        if r is not None:
+            owner = {"source_id": r["source_id"], "name": s["name"],
+                     "username": s["username"], "platform": s["platform"]}
+            break
+    if owner is None:
         abort(404)
+    conn = db.get_conn(DATA_DIR, owner["source_id"])
+    row = conn.execute(
+        """SELECT p.*, ? AS source_name, ? AS source_username,
+                  ? AS source_platform
+           FROM posts p WHERE p.id = ?""",
+        (owner["name"], owner["username"], owner["platform"], post_id),
+    ).fetchone()
     media = conn.execute(
         "SELECT * FROM media_files WHERE post_id = ? ORDER BY position", (post_id,)
     ).fetchall()
@@ -463,18 +526,11 @@ def api_post(post_id):
 
 @app.delete("/api/sources/<source_id>")
 def api_delete_source(source_id):
-    """Remove a source and its posts/comments from the database. Media files
-    on disk are kept (the archive folder is the durable copy)."""
-    conn = db.get_conn(DATA_DIR)
-    if db.get_source(conn, source_id) is None:
+    """Remove a source: its per-source DB file is deleted entirely. Media
+    files on disk are kept (the archive folder is the durable copy)."""
+    if not db.source_exists(DATA_DIR, source_id):
         abort(404)
-    conn.execute("DELETE FROM comments WHERE post_id IN "
-                 "(SELECT id FROM posts WHERE source_id = ?)", (source_id,))
-    conn.execute("DELETE FROM media_files WHERE post_id IN "
-                 "(SELECT id FROM posts WHERE source_id = ?)", (source_id,))
-    conn.execute("DELETE FROM posts WHERE source_id = ?", (source_id,))
-    conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
-    conn.commit()
+    db.delete_source(DATA_DIR, source_id)
     return jsonify({"ok": True})
 
 
@@ -491,7 +547,7 @@ def _row(r):
 
 if __name__ == "__main__":
     os.makedirs(DATA_DIR, exist_ok=True)
-    db.get_conn(DATA_DIR)  # create schema up front
+    db.get_conn(DATA_DIR, None)  # create index schema up front
     # Bind to all interfaces so phones/laptops on the same LAN can open the
     # archive too (e.g. http://<this-pc-ip>:5000). No auth: keep it LAN-only
     # and don't port-forward it to the internet.

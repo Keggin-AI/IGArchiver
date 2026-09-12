@@ -48,10 +48,15 @@ MAX_WORKERS = 12
 REQUEST_TIMEOUT = 15
 
 # Guest requests carry no account, but the shared IP can still be rate-gated.
-# The old fixed 0.8s/page sleep would serialize a 240-page walk over 3+
-# minutes; we go as fast as the IP allows and back off on pushback instead.
-GUEST_PAGE_DELAY_FAST = 0.15   # seconds between pages when all is healthy
-GUEST_PAGE_DELAY_SLOW = 2.0    # seconds between pages after throttling
+# We got login-walled (is_from_rle) on 2026-09-12 after ~2.3k post fetches at
+# full tilt; the wall lifted after ~2h of quiet. Keep the floor high enough
+# that a full-page run stays polite: ~1s between guest HTTP calls process-wide.
+GUEST_PAGE_DELAY_FAST = 0.2    # seconds between pages when all is healthy
+GUEST_PAGE_DELAY_SLOW = 4.0    # seconds between pages after throttling
+
+# Guest archive workers. Each post = 1 page fetch + comment pagination, all
+# paced by the shared pacer, which self-throttles under the anonymous gate.
+GUEST_WORKERS = 6
 
 _tls = threading.local()
 
@@ -331,7 +336,8 @@ class WebGuest:
     # ---------------- guest GraphQL pagination (/api/graphql) ----------------
 
     GRAPHQL_URL = "https://www.instagram.com/api/graphql"
-    DOC_POSTS_PAGE = "27553725110923321"     # ProfilePostsTabContentQuery
+    DOC_POSTS_PAGE = "27553725110923321"     # ProfilePostsTabContentQuery (legacy, rate-limited for guests)
+    DOC_POSTS_CONNECTION_PAGE = "27389614800735091"  # PostsTabContentQuery_connection (what the browser uses)
     DOC_COMMENTS_PAGE = "27659279553772821"  # PostCommentsPaginationQuery
 
     def _gql(self, page_html: str, page_url: str, route: str,
@@ -398,25 +404,76 @@ class WebGuest:
 
     def all_shortcodes(self, username: str, profile: dict,
                        limit: int = 0) -> list:
-        """Every public post shortcode. Drives ProfilePostsTabContentQuery
-        from page 1 (after=None) so the API hands us the cursor chain — the
-        profile HTML grid alone only carries the first 12."""
+        """Every public post shortcode. The profile HTML preloads the first
+        ~12 posts plus an end_cursor; from there the browser's
+        PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection query
+        (doc_id keyed by the profile's connection id) serves each next page.
+        That query honors large page sizes from anonymous clients (tested
+        first=250), so the whole list walk costs single-digit requests. The
+        older username-keyed ProfilePostsTabContentQuery doc_id is
+        hard rate-limited for anonymous clients, so it is only a fallback."""
         html = (getattr(self, "_last_profile_html", "")
                 or f'{{"client_revision":{profile.get("rev") or 1047337441}}}')
         seen = set()
-        codes = []
-        cursor = None
+        codes = list(profile.get("shortcodes") or [])
+        seen.update(codes)
+        cursor = profile.get("posts_cursor")
+        if not cursor and codes:
+            # tolerate sjs-parse misses: edge cursors sit close to each
+            # POLARIS_<pk> edge id in the preloaded payload
+            m = re.findall(r'"id":"POLARIS_\d+".{0,120}?"cursor":"([^"]+)"', html)
+            if m:
+                cursor = m[-1]
+        conn_id = None
+        xm = re.search(r'"all_media_count":null,"id":"(17\d{12,16})"', html)
+        if xm:
+            conn_id = xm.group(1)
+        elif profile.get("id"):
+            conn_id = str(profile["id"])
+        use_connection_query = bool(cursor and conn_id)
+        if not use_connection_query:
+            log.warning("post-list: no preloaded cursor/connection id — "
+                        "falling back to username-keyed query")
+        failed_pages = 0
         while limit == 0 or len(codes) < limit:
-            d = self._gql(html, f"https://www.instagram.com/{username}/",
-                          "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
-                          "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery",
-                          self.DOC_POSTS_PAGE,
-                          {"after": cursor, "first": 12, "username": username,
-                           "is_post_tab_loaded": True})
+            d = None
+            # A page fetch can fail transiently (rate gate / polite-null from
+            # the IP gate) — retry a few times with long backoff before giving
+            # up. A silent early break here meant the archive reported
+            # "Finished" with only part of the post list.
+            for attempt in range(5):
+                if use_connection_query:
+                    d = self._gql(html, f"https://www.instagram.com/{username}/",
+                                  "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
+                                  "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection",
+                                  self.DOC_POSTS_CONNECTION_PAGE,
+                                  {"after": cursor, "first": 250, "id": conn_id})
+                else:
+                    d = self._gql(html, f"https://www.instagram.com/{username}/",
+                                  "comet.igweb.PolarisLoggedOutDesktopWWWProfileRoute",
+                                  "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery",
+                                  self.DOC_POSTS_PAGE,
+                                  {"after": cursor, "first": 12, "username": username,
+                                   "is_post_tab_loaded": True})
+                if d:
+                    break
+                wait = 15.0 * (attempt + 1)
+                log.warning("post-list page failed (after=%s, attempt %d) — "
+                            "backing off %.0fs", cursor, attempt + 1, wait)
+                time.sleep(wait)
             if not d:
-                break
+                failed_pages += 1
+                log.error("post-list pagination gave up after retries at %d "
+                          "codes (cursor=%s) — the run will be INCOMPLETE",
+                          len(codes), cursor)
+                raise IgError(
+                    f"Post list incomplete: Instagram stopped serving pages "
+                    f"at {len(codes)} posts (rate-gated). Wait a bit, then run "
+                    f"the archive again to pick up the rest.")
             u = ((d.get("data") or {}).get("xig_user_by_username")) or {}
-            conn = u.get("polaris_ordered_timeline_connection") or {}
+            conn = (u.get("polaris_ordered_timeline_connection")
+                    or ((d.get("data") or {}).get("node") or {})
+                    .get("polaris_ordered_timeline_connection")) or {}
             edges = conn.get("edges") or []
             if not edges:
                 break
@@ -434,17 +491,20 @@ class WebGuest:
         return codes
 
     def _comment_pages(self, shortcode: str, post: dict,
-                       max_pages: int = 0):
+                       max_pages: int = MAX_COMMENT_PAGES):
         """Yield comment batches: the page-embedded first batch, then
-        PostCommentsPaginationQuery pages (wrapped cursor). max_pages 0 = all.
-        Generator so callers can upsert/tick per page instead of waiting for
-        the whole walk (deep posts can take minutes)."""
+        PostCommentsPaginationQuery pages (wrapped cursor). max_pages 0 = all
+        (capped by MAX_COMMENT_PAGES by default so one mega-post can't pin a
+        worker for the rest of the run). Generator so callers can upsert/tick
+        per page instead of waiting for the whole walk (deep posts can take
+        minutes)."""
         first = list(post.get("comments_page") or [])
         if first:
             yield first
         cursor = post.get("comments_cursor")
         pk = str(post["pk"])
         pages = 0
+        prev_after = None
         seen = {c.get("pk") for c in first if isinstance(c, dict)}
         html = (getattr(self, "_last_post_html", "")
                 or '{"client_revision":1047337441}')
@@ -454,6 +514,11 @@ class WebGuest:
             # page-embedded cursors are raw server cursors; API-returned ones
             # arrive already JSON-wrapped — pass through whatever we got
             after = cursor if cursor.startswith("{") else self._wrap_cursor(cursor)
+            if after == prev_after:
+                # server keeps handing back the same cursor — it will never
+                # advance; stop instead of looping on it forever
+                break
+            prev_after = after
             d = self._gql(html, f"https://www.instagram.com/p/{shortcode}/",
                           "comet.igweb.PolarisLoggedOutDesktopWWWPostRoute",
                           "PolarisLoggedOutDesktopWWWPostCommentsPaginationQuery",
@@ -480,11 +545,15 @@ class WebGuest:
                 break
 
     def post_comments(self, shortcode: str, post: dict,
-                      max_pages: int = 0) -> list:
-        """ALL comments of a public post as one list (see _comment_pages)."""
+                      max_pages: int = MAX_COMMENT_PAGES, tick=None) -> list:
+        """ALL comments of a public post as one list (see _comment_pages).
+        tick(fetched, page), when given, fires after every fetched page so
+        callers keep a live activity tile during long pagination walks."""
         out = []
         for batch in self._comment_pages(shortcode, post, max_pages):
             out.extend(batch)
+            if tick:
+                tick(len(out), len(out) // 24 + 1)
         return out
 
     def profile_posts(self, username: str) -> Optional[dict]:
@@ -629,12 +698,12 @@ class InstagramArchiver:
             _tls.guest = g
         return g
 
-    def _guest_post(self, pk: str, progress=None) -> Optional[dict]:
+    def _guest_post(self, source_id: str, pk: str, progress=None) -> Optional[dict]:
         """Full media dict for one archived post via the guest web path.
         Resolves the shortcode from the DB (the web needs the code, not the
         numeric pk), then fetches the public post page.
         Returns a _WebMedia, or None when the post is gone/private."""
-        shortcode = self._shortcode_of(f"ig:{pk}")
+        shortcode = self._shortcode_of(source_id, f"ig:{pk}")
         if not shortcode:
             return None
         g = self._thread_guest()
@@ -643,11 +712,11 @@ class InstagramArchiver:
             return None
         return InstagramArchiver._WebMedia(d)
 
-    def _guest_comment_sweep(self, pk: str, tick=None,
+    def _guest_comment_sweep(self, source_id: str, pk: str, tick=None,
                              cancel: IsCancelledFn = NO_CANCEL) -> int:
         """Upsert every public comment of one post via the guest web path.
         Returns how many comments were new."""
-        shortcode = self._shortcode_of(f"ig:{pk}")
+        shortcode = self._shortcode_of(source_id, f"ig:{pk}")
         if not shortcode:
             return 0
         g = self._thread_guest()
@@ -661,20 +730,20 @@ class InstagramArchiver:
             # deep walks (a 5.8k-comment post takes minutes of pagination)
             new_count = 0
             for batch in g._comment_pages(shortcode, d):
-                new_count += self._upsert_raw_comments("ig:", pk, batch)
+                new_count += self._upsert_raw_comments(source_id, pk, batch)
                 fetched += len(batch)
                 if tick:
                     tick(fetched, fetched // 24 + 1)
             if not new_count and comments:
                 # ensure the embedded first page is persisted even when the
                 # walk found nothing new
-                new_count = self._upsert_raw_comments("ig:", pk, comments)
+                new_count = self._upsert_raw_comments(source_id, pk, comments)
             return new_count
         except Exception as e:
             log.warning("guest comment pagination %s failed: %s", pk, e)
         if tick:
             tick(fetched, 1)
-        return self._upsert_raw_comments("ig:", pk, comments)
+        return self._upsert_raw_comments(source_id, pk, comments)
 
     def _pick_client(self, guest: bool) -> Client:
         if not guest and self.is_logged_in():
@@ -814,7 +883,7 @@ class InstagramArchiver:
             source_id, medias, progress, base=6.0, span=84.0,
             label=f"Archiving @{username}", activity=activity, cancel=cancel)
 
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         conn.execute(
             "UPDATE sources SET last_refreshed = ? WHERE id = ?",
             (_utcnow(), source_id),
@@ -898,6 +967,8 @@ class InstagramArchiver:
             progress(5, "Fetching full post list (guest pagination)\u2026")
             try:
                 codes = g.all_shortcodes(username, prof, limit=amount or 0)
+            except IgError:
+                raise  # incomplete post list — do NOT archive a partial run
             except Exception as e:
                 log.warning("guest post-list pagination failed: %s", e)
         if amount and amount > 0:
@@ -905,27 +976,47 @@ class InstagramArchiver:
         if not codes:
             progress(100, f"No posts found for @{username}")
             return {"source_id": source_id, "posts": 0, "new_comments": 0}
+        # if the profile advertises more posts than pagination found, say so
+        # up front instead of letting the run "finish" deceptively complete
+        media_count = prof.get("media_count") or 0
+        if media_count and amount == 0 and len(codes) < media_count * 0.95:
+            log.warning("post list found %d of %d advertised posts — run may "
+                        "be incomplete", len(codes), media_count)
+            progress(6, f"WARNING: post list found {len(codes)} of "
+                        f"{media_count} advertised posts")
 
         total = len(codes)
         stats = {"archived": 0, "failed": 0, "new_comments": 0}
         lock = threading.Lock()
         done = 0
+        failed_codes: list = []
 
         def work(code):
             _check_cancel(cancel)
             if activity:
                 activity(code, f"post {code}: fetching (guest)")
             try:
+                # per-thread guest session: a shared WebGuest mutates cookie
+                # and page-context state across workers (the "media +
+                # comments" tile stalling and the watchdog killing the run
+                # was one symptom of that)
+                g = self._thread_guest()
                 d = g.post(code)
                 if d is None:
+                    with lock:
+                        failed_codes.append(code)
                     return {"archived": 0, "failed": 1, "new_comments": 0}
                 m = InstagramArchiver._WebMedia(d)
                 if activity:
                     activity(code, f"post {code}: media + comments")
 
                 # deep comment pagination via /api/graphql (all pages)
+                def walk_tick(fetched, page=None):
+                    if activity:
+                        activity(code, f"post {code}: {fetched} comments fetched")
+
                 try:
-                    all_comments = g.post_comments(code, d)
+                    all_comments = g.post_comments(code, d, tick=walk_tick)
                     d["comments_page"] = all_comments
                 except Exception as e:
                     log.warning("guest comment pagination %s failed: %s", code, e)
@@ -947,7 +1038,7 @@ class InstagramArchiver:
                 if activity:
                     activity(code, None)
 
-        with ThreadPoolExecutor(max_workers=min(6, MAX_WORKERS)) as pool:
+        with ThreadPoolExecutor(max_workers=min(GUEST_WORKERS, MAX_WORKERS)) as pool:
             futures = [pool.submit(work, c) for c in codes]
             for fut in as_completed(futures):
                 r = fut.result()
@@ -959,11 +1050,19 @@ class InstagramArchiver:
                     progress(6.0 + 90.0 * done / max(total, 1),
                              f"Archiving @{username} (guest): {done}/{total}")
 
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         conn.execute("UPDATE sources SET last_refreshed = ? WHERE id = ?",
                      (_utcnow(), source_id))
         conn.commit()
         skipped = stats["failed"]
+        # A large failure rate with an otherwise healthy list walk means
+        # Instagram is login-walling post pages (is_from_rle) — say so.
+        if skipped and skipped >= total * 0.2 and failed_codes:
+            raise IgError(
+                f"Only {total - skipped}/{total} posts could be fetched — "
+                f"Instagram is redirecting guest post pages to a login wall "
+                f"from this IP. Log in in Settings and run again; already-"
+                f"archived posts are kept.")
         progress(100, f"Archived {total - skipped}/{total} posts for @{username}"
                  + (f" ({skipped} skipped)" if skipped else ""))
         return {"source_id": source_id, "posts": total - skipped,
@@ -974,7 +1073,7 @@ class InstagramArchiver:
         """Refresh exactly one post: live counts, media, and a full comment
         sweep. pk may be bare or 'ig:<pk>'."""
         pk = str(pk).split(":", 1)[-1]
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "instagram":
             raise IgError("Source not found")
@@ -1001,7 +1100,7 @@ class InstagramArchiver:
         if m is None:
             # Guest/web path: fetch the public post page (no login).
             progress(5, f"Fetching post {pk} (guest/web)\u2026")
-            shortcode = self._shortcode_of(f"ig:{pk}")
+            shortcode = self._shortcode_of(source_id, f"ig:{pk}")
             if not shortcode:
                 raise IgError(f"No archived permalink for post {pk}")
             g = self._thread_guest()
@@ -1101,7 +1200,7 @@ class InstagramArchiver:
                      activity=None, cancel: IsCancelledFn = NO_CANCEL,
                      only: Optional[List[str]] = None,
                      exclude: Optional[List[str]] = None) -> dict:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         source = db.get_source(conn, source_id)
         if source is None or source["platform"] != "instagram":
             raise IgError("Source not found")
@@ -1141,7 +1240,8 @@ class InstagramArchiver:
         # --- 2. Bulk count diff: live like/comment totals vs archived ones.
         # One cheap media_info call per post; only posts whose counts changed
         # (or whose media needs repair) get the full refresh treatment. ---
-        live_counts = self._bulk_live_counts(all_pks, progress, base=10.0, span=48.0)
+        live_counts = self._bulk_live_counts(source_id, all_pks, progress,
+                                             base=10.0, span=48.0)
         stale = []
         for r in rows:
             pk = r["external_id"]
@@ -1179,7 +1279,7 @@ class InstagramArchiver:
                 try:
                     if wcl is not None:
                         return wcl.media_info(int(pk))
-                    return self._guest_post(pk)
+                    return self._guest_post(source_id, pk)
                 except Exception as e:
                     log.warning("media_info %s failed: %s", pk, e)
                     return None
@@ -1199,7 +1299,7 @@ class InstagramArchiver:
 
         # --- 4. Comment sweep for EVERY archived post (parallel) ---
         new_comments = self._refresh_all_comments_parallel(
-            all_pks, progress, base=85.0, span=13.0, activity=activity,
+            source_id, all_pks, progress, base=85.0, span=13.0, activity=activity,
             cancel=cancel)
 
         conn.execute(
@@ -1215,7 +1315,7 @@ class InstagramArchiver:
         return {"source_id": source_id, "posts": len(all_pks),
                 "new_comments": new_comments, "repaired_media": repaired_files}
 
-    def _bulk_live_counts(self, pks: list, progress: ProgressFn,
+    def _bulk_live_counts(self, source_id: str, pks: list, progress: ProgressFn,
                           base: float, span: float) -> dict:
         """One cheap media_info call per post, in parallel; returns
         {pk: {'like_count', 'comment_count'}} (missing entry = fetch failed)."""
@@ -1231,10 +1331,10 @@ class InstagramArchiver:
             try:
                 if wcl is not None:
                     m = wcl.media_info(int(pk))
-                    self._backfill_poster(pk, m)
+                    self._backfill_poster(source_id, pk, m)
                     return pk, {"like_count": _a(m, "like_count"),
                                 "comment_count": _a(m, "comment_count")}
-                gm = self._guest_post(pk)
+                gm = self._guest_post(source_id, pk)
                 if gm is None:
                     return pk, None
                 return pk, {"like_count": _a(gm, "like_count"),
@@ -1295,17 +1395,18 @@ class InstagramArchiver:
             log.warning("embed fetch %s failed: %s", shortcode, e)
             return None
 
-    def _shortcode_of(self, post_id: str) -> Optional[str]:
-        conn = db.get_conn(self.data_dir)
+    def _shortcode_of(self, source_id: str, post_id: str) -> Optional[str]:
+        conn = db.get_conn(self.data_dir, source_id)
         row = conn.execute("SELECT permalink FROM posts WHERE id = ?", (post_id,)).fetchone()
         if not row or not row["permalink"]:
             return None
         return row["permalink"].rstrip("/").split("/")[-1] or None
 
-    def _backfill_poster(self, pk, m) -> None:
+    def _backfill_poster(self, source_id: str, pk, m) -> None:
         """Give video rows a poster image if they don't have one (older rows
-        from before poster support). Cheap: only touches posts missing it."""
-        conn = db.get_conn(self.data_dir)
+        from before poster support). Cheap: only touches posts missing it.
+        Posters live inside the post's own folder: media/<source>/<pk>/."""
+        conn = db.get_conn(self.data_dir, source_id)
         if _a(m, "media_type") != VIDEO:
             return
         rows = conn.execute(
@@ -1318,7 +1419,7 @@ class InstagramArchiver:
         poster_url = _s(_a(m, "thumbnail_url"))
         if not poster_url:
             return
-        dest = os.path.join(self.media_dir, _safe_dir(f"ig:{pk}"))
+        dest = os.path.join(self.media_dir, _safe_dir(source_id), str(pk))
         for r in rows:
             try:
                 rel, _ = self._download_url(poster_url, dest, "poster")
@@ -1329,7 +1430,7 @@ class InstagramArchiver:
                 break
         conn.commit()
 
-    def _refresh_all_comments_parallel(self, pks: list, progress: ProgressFn,
+    def _refresh_all_comments_parallel(self, source_id: str, pks: list, progress: ProgressFn,
                                        base: float, span: float,
                                        activity=None,
                                        cancel: IsCancelledFn = NO_CANCEL) -> int:
@@ -1351,11 +1452,12 @@ class InstagramArchiver:
                                + (f" (page {page})" if page else ""))
                         activity(f"c{pk}", msg)
                 if wcl is not None:
-                    return self._refresh_post_comments("ig:", pk, client=wcl,
+                    return self._refresh_post_comments(source_id, pk, client=wcl,
                                                        cancel=cancel, tick=tick)
                 # Guest sweep: full comment pagination from the public post
                 # page (first page embedded, rest via /api/graphql).
-                return self._guest_comment_sweep(pk, tick=tick, cancel=cancel)
+                return self._guest_comment_sweep(source_id, pk, tick=tick,
+                                                 cancel=cancel)
             except JobCancelled:
                 raise
             except Exception as e:
@@ -1377,7 +1479,7 @@ class InstagramArchiver:
     # ---------------- internals ----------------
 
     def _save_source(self, source_id: str, user) -> None:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         pic_path = None
         pic_hash = None
         pic_url = _s(_a(user, "profile_pic_url"))
@@ -1416,7 +1518,7 @@ class InstagramArchiver:
                       client: Optional[Client] = None,
                       cancel: IsCancelledFn = NO_CANCEL, tick=None,
                       guest_comments: Optional[list] = None) -> dict:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         post_id = f"ig:{_a(m, 'pk')}"
         new_comments = 0
         _check_cancel(cancel)
@@ -1499,7 +1601,7 @@ class InstagramArchiver:
         elif client is None:
             # logged out (or session expired): sweep comments through the
             # guest web path — the private-API sweep cannot run anonymously.
-            new_comments = self._guest_comment_sweep(m.pk, tick=tick,
+            new_comments = self._guest_comment_sweep(source_id, m.pk, tick=tick,
                                                      cancel=cancel)
         else:
             new_comments = self._refresh_post_comments(source_id, m.pk,
@@ -1510,7 +1612,7 @@ class InstagramArchiver:
     def _upsert_raw_comments(self, source_id: str, media_pk, comments: list) -> int:
         """Upsert a list of raw web-API comment dicts (same shape the private
         sweep parses). Returns how many were new."""
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         post_id = f"ig:{media_pk}"
         new_count = 0
         now = _utcnow()
@@ -1533,7 +1635,8 @@ class InstagramArchiver:
                 try:
                     mpath, msha = self._download_url(
                         murl,
-                        os.path.join(self.media_dir, _safe_dir(post_id), "comments"),
+                        os.path.join(self.media_dir, _safe_dir(source_id),
+                                     str(media_pk), "comments"),
                         f"c{c['pk']}",
                     )
                 except Exception as e:
@@ -1570,7 +1673,7 @@ class InstagramArchiver:
                             base: float, total: float) -> int:
         """Re-fetch media for posts whose files failed integrity checks (or
         never downloaded). Returns the number of posts repaired."""
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         rows = conn.execute(
             """SELECT DISTINCT mf.post_id FROM media_files mf
                JOIN posts p ON p.id = mf.post_id
@@ -1595,14 +1698,14 @@ class InstagramArchiver:
                 if m is None:
                     # guest/web path (or session failed): public post page
                     # carries fresh URLs with no login
-                    m = self._guest_post(str(pk))
+                    m = self._guest_post(source_id, str(pk))
                 if m is None:
                     # last resort: unauthenticated embed endpoint
-                    m = self._embed_as_media(pk)
+                    m = self._embed_as_media(source_id, pk)
                 if m is None:
                     raise IgError("no source for media")
                 files = self._download_media(source_id, post_id, m, client=wcl)
-                db.replace_media(self._conn(), post_id, files)
+                db.replace_media(self._conn(source_id), post_id, files)
                 return True
             except Exception as e:
                 log.warning("re-download failed for %s: %s", post_id, e)
@@ -1619,10 +1722,10 @@ class InstagramArchiver:
                          f"Re-downloading media {done}/{len(rows_list)}")
         return fixed
 
-    def _embed_as_media(self, pk):
+    def _embed_as_media(self, source_id: str, pk):
         """Build a minimal media-like object from embed data (for downloads)."""
         from types import SimpleNamespace
-        shortcode = self._shortcode_of(f"ig:{pk}")
+        shortcode = self._shortcode_of(source_id, f"ig:{pk}")
         if not shortcode:
             return None
         emb = self.embed_media_info(shortcode)
@@ -1691,7 +1794,7 @@ class InstagramArchiver:
     def _refresh_post_comments(self, source_id: str, media_pk,
                                client=None, max_pages: int = MAX_COMMENT_PAGES,
                                cancel: IsCancelledFn = NO_CANCEL, tick=None) -> int:
-        conn = db.get_conn(self.data_dir)
+        conn = db.get_conn(self.data_dir, source_id)
         post_id = f"ig:{media_pk}"
         new_count = 0
         now = _utcnow()
@@ -1719,7 +1822,8 @@ class InstagramArchiver:
                     try:
                         mpath, msha = self._download_url(
                             murl,
-                            os.path.join(self.media_dir, _safe_dir(post_id), "comments"),
+                            os.path.join(self.media_dir, _safe_dir(source_id),
+                                         str(media_pk), "comments"),
                             f"c{c['pk']}",
                         )
                     except Exception as e:
@@ -1751,8 +1855,8 @@ class InstagramArchiver:
             conn.commit()
         return new_count
 
-    def _conn(self):
-        return db.get_conn(self.data_dir)
+    def _conn(self, source_id: str):
+        return db.get_conn(self.data_dir, source_id)
 
     # ---------------- downloads ----------------
 
@@ -1797,7 +1901,7 @@ class InstagramArchiver:
 
         if items is None:
             # No direct URLs — resolve via the unauthenticated embed page
-            shortcode = self._shortcode_of(post_id)
+            shortcode = self._shortcode_of(source_id, post_id)
             emb = self.embed_media_info(shortcode) if shortcode else None
             if emb:
                 if media_type_raw == ALBUM:

@@ -1,58 +1,106 @@
-"""SQLite persistence for the archive.
+"""SQLite persistence for the archive — one database file per source.
 
-Schema is deliberately flat and platform-neutral so Instagram and Facebook
-archives share one viewer:
+Every archived page/profile gets its own SQLite file under data/db/:
 
-  sources      one row per archived page/profile
-  posts        one row per archived post (caption, counts, tags, timestamps)
-  media_files  one row per downloaded/recorded media item (URL + sha256 + path)
-  comments     one row per comment or reply (upserted on every refresh, so
-               comments that arrive after the post was archived get picked up)
+  data/db/index.db          global index: which sources exist (sources table)
+  data/db/ig_15035539545.db one per source: posts, media_files, comments,
+                            comment_authors (+ a single-row sources copy)
 
-The canonical identity of everything is the platform id (e.g. "ig:123456",
-"fb:987654_123"), which makes re-archiving idempotent.
+Benefits: deleting a source is just removing its file, per-source backup/copy
+is trivial, and one runaway refresh can't bloat the whole archive.
+
+Row identity is unchanged — the platform id ("ig:123", "fb:987_123") is still
+the canonical key everywhere, so the rest of the codebase looks the same. The
+only visible change is that a connection is now scoped to a source:
+
+  conn = db.get_conn(data_dir, "ig:15035539545")   # posts/comments/media
+  conn = db.get_conn(data_dir)                     # the global index
+
+Legacy migration: get_conn() auto-migrates an old single archive.db into the
+per-source layout on first touch (the original file is kept as archive.db.bak).
 """
 
 import os
+import re
+import shutil
 import sqlite3
 import threading
 
 from typing import Optional
 
-DB_FILENAME = "archive.db"
+DB_DIRNAME = "db"
+INDEX_FILENAME = "index.db"
+LEGACY_DB_FILENAME = "archive.db"
 
 _local = threading.local()
 
 
-def db_path(data_dir: str) -> str:
-    return os.path.join(data_dir, DB_FILENAME)
+def db_dir(data_dir: str) -> str:
+    return os.path.join(data_dir, DB_DIRNAME)
 
 
-def get_conn(data_dir: str) -> sqlite3.Connection:
-    """Thread-local connection so background jobs and request threads don't share cursors.
+def db_path(data_dir: str, source_id: Optional[str] = None) -> str:
+    """Filesystem path of the index DB or a source's DB."""
+    if source_id is None:
+        return os.path.join(db_dir(data_dir), INDEX_FILENAME)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", source_id.replace(":", ""))
+    return os.path.join(db_dir(data_dir), f"{safe}.db")
 
-    WAL mode allows concurrent readers with one writer; busy_timeout makes
-    parallel job threads wait for the write lock instead of failing with
-    'database is locked' (they queue up and proceed as it frees)."""
-    conn = getattr(_local, "conn", None)
-    if conn is None:
-        os.makedirs(data_dir, exist_ok=True)
-        conn = sqlite3.connect(db_path(data_dir), timeout=60)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=60000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        _local.conn = conn
-        _init_schema(conn)
+
+def _conn_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _new_conn(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=60)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=60000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
+def get_conn(data_dir: str, source_id: Optional[str] = None) -> sqlite3.Connection:
+    """Thread-local connection to the global index DB (source_id=None) or to
+    one source's DB. Connections are keyed by absolute path, so a thread can
+    hold several at once without them clobbering each other.
+
+    WAL mode allows concurrent readers with one writer; busy_timeout makes
+    parallel job threads wait for the write lock instead of failing with
+    'database is locked'."""
+    path = db_path(data_dir, source_id)
+    key = _conn_key(path)
+    conns = getattr(_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _local.conns = conns
+    conn = conns.get(key)
+    if conn is None:
+        conn = _new_conn(path)
+        conns[key] = conn
+        _init_schema(conn, source_id is None)
+    return conn
+
+
+def close_all() -> None:
+    """Close every connection held by this thread (used by tests/scripts)."""
+    conns = getattr(_local, "conns", None)
+    if conns:
+        for conn in conns.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _local.conns = {}
+
+
+# ---------------------------------------------------------------- schema
+
+SOURCE_SCHEMA = """
         CREATE TABLE IF NOT EXISTS sources (
-            id                TEXT PRIMARY KEY,   -- 'ig:<username>' | 'fb:<page_id>'
+            id                TEXT PRIMARY KEY,   -- 'ig:<pk>' | 'fb:<page_id>'
             platform          TEXT NOT NULL,      -- 'instagram' | 'facebook'
             external_id       TEXT NOT NULL,      -- ig user pk / fb page id
             username          TEXT,               -- handle (ig) / page id (fb)
@@ -65,7 +113,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             created_at        TEXT,
             last_refreshed    TEXT
         );
+"""
 
+FULL_SCHEMA = """
         CREATE TABLE IF NOT EXISTS posts (
             id                TEXT PRIMARY KEY,   -- 'ig:<pk>' | 'fb:<post_id>'
             source_id         TEXT NOT NULL REFERENCES sources(id),
@@ -136,37 +186,159 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_posts_source ON posts (source_id, taken_at DESC);
         CREATE INDEX IF NOT EXISTS idx_comments_post ON comments (post_id, created_at ASC);
-        """
-    )
+"""
+
+
+def _init_schema(conn: sqlite3.Connection, index: bool) -> None:
+    if index:
+        conn.executescript(SOURCE_SCHEMA)
+    else:
+        # Every source DB carries the full schema (a single-row sources table
+        # makes each file self-describing and keeps the helpers unchanged).
+        conn.executescript(SOURCE_SCHEMA + FULL_SCHEMA)
     _migrate(conn)
     conn.commit()
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """In-place migrations for databases created before a given column existed."""
-    mf_cols = {r[1] for r in conn.execute("PRAGMA table_info(media_files)")}
-    if "verified_at" not in mf_cols:
-        conn.execute("ALTER TABLE media_files ADD COLUMN verified_at TEXT")
-    for col in ("poster_path", "poster_url"):
-        if col not in mf_cols:
-            conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} TEXT")
+    """In-place migrations for databases created before a given column existed.
+    Tolerates the index DB, which only carries the sources table."""
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "media_files" in tables:
+        mf_cols = {r[1] for r in conn.execute("PRAGMA table_info(media_files)")}
+        if "verified_at" not in mf_cols:
+            conn.execute("ALTER TABLE media_files ADD COLUMN verified_at TEXT")
+        for col in ("poster_path", "poster_url"):
+            if col not in mf_cols:
+                conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} TEXT")
 
-    c_cols = {r[1] for r in conn.execute("PRAGMA table_info(comments)")}
-    for col in ("author_id", "media_kind", "media_url", "media_path", "media_sha256"):
-        if col not in c_cols:
-            conn.execute(f"ALTER TABLE comments ADD COLUMN {col} TEXT")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS comment_authors (
-            id               TEXT PRIMARY KEY,
-            platform         TEXT NOT NULL,
-            external_id      TEXT NOT NULL,
-            current_username TEXT,
-            current_name     TEXT,
-            profile_url      TEXT,
-            first_seen_at    TEXT,
-            last_seen_at     TEXT,
-            UNIQUE (platform, external_id)
-        )""")
+    if "comments" in tables:
+        c_cols = {r[1] for r in conn.execute("PRAGMA table_info(comments)")}
+        for col in ("author_id", "media_kind", "media_url", "media_path", "media_sha256"):
+            if col not in c_cols:
+                conn.execute(f"ALTER TABLE comments ADD COLUMN {col} TEXT")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS comment_authors (
+                id               TEXT PRIMARY KEY,
+                platform         TEXT NOT NULL,
+                external_id      TEXT NOT NULL,
+                current_username TEXT,
+                current_name     TEXT,
+                profile_url      TEXT,
+                first_seen_at    TEXT,
+                last_seen_at     TEXT,
+                UNIQUE (platform, external_id)
+            )""")
+
+
+# ------------------------------------------------- legacy single-DB import
+
+def _legacy_db_path(data_dir: str) -> str:
+    return os.path.join(data_dir, LEGACY_DB_FILENAME)
+
+
+def migrate_legacy_if_needed(data_dir: str) -> Optional[str]:
+    """One-time migration from the old single archive.db to per-source files.
+
+    Idempotent: no-ops when no legacy file exists (or it was already backed
+    up). Returns a status string when a migration ran, else None."""
+    legacy = _legacy_db_path(data_dir)
+    backup = legacy + ".bak"
+    if not os.path.exists(legacy):
+        return None
+    if os.path.exists(backup):
+        return None  # already migrated; leftover file is just a backup
+
+    conn = _new_conn(legacy)
+    try:
+
+        def _copy(src_table: str, dest_conn, select_sql: str, params) -> None:
+            """Copy rows legacy -> per-source DB matching on shared column
+            names (tolerates old DBs missing newer columns)."""
+            src_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({src_table})")]
+            dst_cols = {r[1] for r in dest_conn.execute(f"PRAGMA table_info({src_table})")}
+            cols = [c for c in src_cols if c in dst_cols]
+            collist = ", ".join(cols)
+            dest_conn.execute(
+                f"INSERT OR REPLACE INTO {src_table} ({collist}) "
+                f"SELECT {collist} FROM main.{src_table} " + select_sql, params)
+
+        sources = conn.execute(
+            "SELECT * FROM sources ORDER BY created_at").fetchall()
+        for s in sources:
+            sid = s["id"]
+            sconn = get_conn(data_dir, sid)
+            _copy("sources", sconn, "WHERE id = ?", (sid,))
+            _copy("posts", sconn, "WHERE source_id = ?", (sid,))
+            _copy("media_files", sconn,
+                  "WHERE post_id IN (SELECT id FROM main.posts WHERE source_id = ?)",
+                  (sid,))
+            _copy("comments", sconn,
+                  "WHERE post_id IN (SELECT id FROM main.posts WHERE source_id = ?)",
+                  (sid,))
+            _copy("comment_authors", sconn,
+                  "WHERE id IN (SELECT DISTINCT author_id FROM main.comments "
+                  "WHERE post_id IN (SELECT id FROM main.posts WHERE source_id = ?))",
+                  (sid,))
+            sconn.commit()
+    finally:
+        conn.close()
+        close_all()
+
+    shutil.move(legacy, backup)
+    return f"Migrated legacy {LEGACY_DB_FILENAME} into per-source databases " \
+           f"(original kept as {os.path.basename(backup)})"
+
+
+# ---------- cross-source lookups (the app needs these) ----------
+
+def list_sources(data_dir: str) -> list:
+    """All archived sources from the global index, newest first."""
+    conn = get_conn(data_dir, None)
+    return conn.execute(
+        "SELECT * FROM sources ORDER BY created_at DESC").fetchall()
+
+
+def get_source(conn: sqlite3.Connection, source_id: str) -> Optional[sqlite3.Row]:
+    """Look up a source. `conn` may be either a source DB connection or the
+    index connection — both carry the sources table."""
+    row = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+    if row is not None:
+        return row
+    try:
+        return get_conn_from(conn, None).execute(
+            "SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+    except Exception:
+        return None
+
+
+def get_conn_from(conn: sqlite3.Connection, source_id: Optional[str]) -> sqlite3.Connection:
+    """Derive the data_dir from an existing connection and open (thread-local)
+    the index DB (source_id=None) or the given source's DB."""
+    path = conn.execute("PRAGMA database_list").fetchall()
+    dbfile = next((r[2] for r in path if r[1] == "main"), None)
+    if not dbfile:
+        raise ValueError("connection has no main database file")
+    return get_conn(os.path.dirname(os.path.dirname(dbfile)), source_id)
+
+
+def source_exists(data_dir: str, source_id: str) -> bool:
+    return get_source(get_conn(data_dir, None), source_id) is not None
+
+
+def delete_source(data_dir: str, source_id: str) -> None:
+    """Remove a source everywhere: drop its DB file, then drop the index row.
+    (Media files on disk are kept — the archive folder is the durable copy.)"""
+    iconn = get_conn(data_dir, None)
+    iconn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+    iconn.commit()
+    path = db_path(data_dir, source_id)
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(path + suffix)
+        except FileNotFoundError:
+            pass
 
 
 # ---------- generic upsert helpers ----------
@@ -192,6 +364,33 @@ def upsert_source(conn, row: dict) -> None:
         row,
     )
     conn.commit()
+    # Mirror into the global index so the app can list sources without
+    # opening every per-source file. Best-effort: index failures must not
+    # break archiving.
+    try:
+        iconn = get_conn_from(conn, None)
+        iconn.execute(
+            """INSERT INTO sources (id, platform, external_id, username, name,
+                   profile_url, profile_pic_url, profile_pic_path,
+                   profile_pic_sha256, meta, created_at, last_refreshed)
+               VALUES (:id, :platform, :external_id, :username, :name,
+                   :profile_url, :profile_pic_url, :profile_pic_path,
+                   :profile_pic_sha256, :meta, :created_at, :last_refreshed)
+               ON CONFLICT(id) DO UPDATE SET
+                   external_id = excluded.external_id,
+                   username    = excluded.username,
+                   name        = excluded.name,
+                   profile_url = excluded.profile_url,
+                   profile_pic_url = excluded.profile_pic_url,
+                   profile_pic_path = excluded.profile_pic_path,
+                   profile_pic_sha256 = excluded.profile_pic_sha256,
+                   meta        = excluded.meta,
+                   last_refreshed = excluded.last_refreshed""",
+            row,
+        )
+        iconn.commit()
+    except Exception:
+        pass
 
 
 def upsert_post(conn, row: dict) -> None:
@@ -296,7 +495,3 @@ def upsert_comment(conn, row: dict) -> bool:
         row,
     )
     return is_new
-
-
-def get_source(conn, source_id: str) -> Optional[sqlite3.Row]:
-    return conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()

@@ -90,7 +90,10 @@ class JobManager:
                     j = self._jobs.get(jid)
                     if j:
                         j["status"] = "cancelled"
-                        j["message"] = "Cancelled by user"
+                        # distinguish a real user cancel from the watchdog's
+                        # stall-kill — "Cancelled by user" was shown even when
+                        # the watchdog had stopped a hung run
+                        j["message"] = j.pop("cancel_reason", None) or "Cancelled by user"
                         j["finished"] = utcnow()
                         j["activity"] = {}
             except Exception as e:  # noqa: BLE001 — surface any failure to the UI
@@ -115,6 +118,7 @@ class JobManager:
                 return False
             j["cancelled"] = True
             j["message"] = "Cancelling\u2026"
+            j["cancel_reason"] = "Cancelled by user"
         return True
 
     def _ensure_watchdog(self) -> None:
@@ -143,6 +147,8 @@ class JobManager:
                         if now - epoch > globals()["STALL_LIMIT_SECONDS"]:
                             stalled.append((j["id"], w, j["title"], a.get("msg")))
                             j["cancelled"] = True
+                            j["cancel_reason"] = (f"Auto-cancelled — worker '{w}' "
+                                                  f"stuck on '{a.get('msg', '')[:60]}'")
                             j["message"] = (f"Cancelling — worker '{w}' stuck: "
                                             f"{a.get('msg', '')[:60]}")
             for jid, w, title, msg in stalled:
