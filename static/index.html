@@ -69,6 +69,16 @@
 
   <section id="sources" class="card">
     <h2>Archived sources</h2>
+    <form id="commentSearchForm" class="comment-search">
+      <input id="commentSearch" placeholder="Search comments by @username across the whole archive…"
+             autocomplete="off">
+      <select id="commentSearchBy" title="Search by">
+        <option value="username">@username</option>
+        <option value="text">comment text</option>
+      </select>
+      <button type="submit">Search</button>
+    </form>
+    <div id="commentResults" class="comment-results hidden"></div>
     <div id="sourceList" class="source-list"></div>
   </section>
 

@@ -369,6 +369,45 @@ def api_posts():
     })
 
 
+@app.get("/api/comments/search")
+def api_comment_search():
+    """Search comments across the whole archive. by=username matches the
+    commenter's handle; by=text searches comment body; q is the term."""
+    q = (request.args.get("q") or "").strip()
+    by = (request.args.get("by") or "username").strip()
+    source = (request.args.get("source") or "").strip()
+    offset = int(request.args.get("offset", 0))
+    limit = min(int(request.args.get("limit", 50)), 200)
+    if not q:
+        return jsonify({"comments": [], "total": 0})
+    conn = db.get_conn(DATA_DIR)
+    if by == "username":
+        where, param = "LOWER(c.author_username) LIKE ?", f"%{q.lower()}%"
+    else:
+        where, param = "LOWER(c.text) LIKE ?", f"%{q.lower()}%"
+    source_clause = "AND p.source_id = ?" if source else ""
+    base_params: list = [param] + ([source] if source else [])
+    rows = conn.execute(
+        f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
+                   p.caption AS post_caption, s.username AS source_username,
+                   s.name AS source_name
+            FROM comments c
+            JOIN posts p ON p.id = c.post_id
+            JOIN sources s ON s.id = p.source_id
+            WHERE {where} {source_clause}
+            ORDER BY c.created_at DESC
+            LIMIT ? OFFSET ?""",
+        base_params + [limit, offset],
+    ).fetchall()
+    total = conn.execute(
+        f"""SELECT COUNT(*) AS n FROM comments c
+            JOIN posts p ON p.id = c.post_id
+            WHERE {where} {source_clause}""",
+        base_params,
+    ).fetchone()["n"]
+    return jsonify({"comments": [_row(r) for r in rows], "total": total})
+
+
 @app.get("/api/posts/<post_id>")
 def api_post(post_id):
     conn = db.get_conn(DATA_DIR)

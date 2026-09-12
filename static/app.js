@@ -304,6 +304,101 @@ async function loadSources() {
   }
 }
 
+// ---------- global comment search ----------
+
+let commentSearchAbort = null;
+
+async function runCommentSearch(offset = 0) {
+  const q = $("#commentSearch").value.trim();
+  if (!q) return;
+  const by = $("#commentSearchBy").value;
+  const box = $("#commentResults");
+  box.classList.remove("hidden");
+  if (offset === 0) box.innerHTML = '<div class="empty">Searching…</div>';
+  if (commentSearchAbort) commentSearchAbort.abort();
+  commentSearchAbort = new AbortController();
+  try {
+    const d = await api(`/api/comments/search?q=${encodeURIComponent(q)}&by=${by}&offset=${offset}&limit=50`,
+                        { signal: commentSearchAbort.signal });
+    if (offset === 0) box.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "search-head";
+    head.textContent = `${d.total} comment${d.total === 1 ? "" : "s"} ${by === "username" ? "from" : "matching"} "${q}"`;
+    if (offset === 0) box.appendChild(head);
+    if (!d.comments.length && offset === 0) {
+      box.innerHTML += '<div class="empty">No matches in the archive.</div>';
+      return;
+    }
+    d.comments.forEach((c) => box.appendChild(commentResultCard(c)));
+    if (offset + d.comments.length < d.total) {
+      const more = document.createElement("div");
+      more.className = "center";
+      const btn = document.createElement("button");
+      btn.textContent = "Load more";
+      btn.addEventListener("click", () => { more.remove(); runCommentSearch(offset + 50); });
+      more.appendChild(btn);
+      box.appendChild(more);
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") toast(e.message, true);
+  }
+}
+
+function commentResultCard(c) {
+  const row = document.createElement("div");
+  row.className = "comment result";
+  const who = document.createElement("div");
+  who.className = "who-line";
+  const name = document.createElement("span");
+  name.className = "who";
+  name.textContent = c.author_name || c.author_username || "unknown";
+  if (c.author_username) {
+    const handle = document.createElement("a");
+    handle.className = "handle";
+    handle.href = c.author_url || "#";
+    handle.target = "_blank";
+    handle.textContent = "@" + c.author_username;
+    who.appendChild(handle);
+  }
+  const when = document.createElement("span");
+  when.className = "when";
+  when.textContent = fmtDate(c.created_at);
+  who.appendChild(when);
+
+  const txt = document.createElement("div");
+  txt.className = "txt";
+  txt.textContent = c.text || (c.media_kind ? `[${c.media_kind}]` : "");
+
+  const ctx = document.createElement("div");
+  ctx.className = "hash";
+  const a = document.createElement("a");
+  a.href = "#";
+  a.textContent = "on " + (c.source_name || c.source_username || c.post_id)
+    + " · post " + fmtDate(c.post_taken_at);
+  a.addEventListener("click", (e) => {
+    e.preventDefault();
+    openPost(c.post_id);
+    $("#modal").scrollIntoView;
+    window.scrollTo(0, 0);
+  });
+  ctx.appendChild(a);
+
+  row.append(who, txt, ctx);
+  return row;
+}
+
+$("#commentSearchForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  runCommentSearch(0);
+});
+let searchDebounce = null;
+$("#commentSearch").addEventListener("input", () => {
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(() => {
+    if ($("#commentSearch").value.trim().length >= 2) runCommentSearch(0);
+  }, 400);
+});
+
 function renderSources() {
   const list = $("#sourceList");
   list.innerHTML = "";

@@ -291,3 +291,19 @@ select.comment-sort:focus { outline: none; border-color: var(--accent); }
   padding: 10px 16px; z-index: 100; font-size: 13px;
 }
 .toast.error { border-color: var(--danger); color: var(--danger); }
+/* global comment search */
+.comment-search {
+  display: flex; gap: 6px; margin: 10px 0 4px;
+}
+.comment-search input { flex: 1; }
+.comment-results {
+  margin: 8px 0 4px; padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+.comment-results .search-head { font-size: 12px; color: var(--muted); margin: 6px 0; }
+.comment.result { padding: 8px 6px; border-radius: 6px; }
+.comment.result:hover { background: var(--panel2); }
+.comment.result .who-line { display: flex; align-items: baseline; gap: 8px; }
+.comment.result .txt { margin-top: 2px; white-space: pre-wrap; word-break: break-word; }
+.comment.result .hash a { color: var(--accent2); text-decoration: none; }
+.comment.result .hash a:hover { text-decoration: underline; }
