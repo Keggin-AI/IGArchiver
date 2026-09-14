@@ -13,7 +13,7 @@ import os
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
-from archivr import db, fb, ig, jobs
+from archivr import analysis, analysis_models, db, fb, ig, jobs
 
 # The archivers log useful operational detail at INFO — which post was
 # skipped as already complete, when the Facebook throttle slows itself down
@@ -490,6 +490,15 @@ def api_posts():
         # LIKE with the quoted key/value keeps it exact even inside longer names
         tag_clause = "AND p.tags LIKE ?"
         params.append(f'%"username": "{tag}"%')
+    # topic filter (offline analysis, independent of tagged-account tags):
+    # match posts carrying a topic row with the exact tag value.
+    topic = (request.args.get("topic") or "").strip()
+    topic_clause = ""
+    if topic:
+        topic_clause = ("AND EXISTS (SELECT 1 FROM post_tags pt "
+                        "WHERE pt.post_id = p.id AND pt.kind = 'topic' "
+                        "AND pt.tag = ?)")
+        params.append(topic)
     # date filters on taken_at (ISO UTC strings compare correctly as text):
     #   after=DATE    -> taken_at >= DATE  (00:00 that day)
     #   before=DATE   -> taken_at <  next day (exclusive of that day)
@@ -543,13 +552,13 @@ def api_posts():
                     (SELECT mf5.source_url FROM media_files mf5 WHERE mf5.post_id = p.id
                        ORDER BY mf5.position LIMIT 1)
                   ) AS thumb_url
-           FROM posts p WHERE p.source_id = ?""" + tag_clause + date_clause + f"""
+           FROM posts p WHERE p.source_id = ?""" + tag_clause + topic_clause + date_clause + f"""
            ORDER BY {order_sql} LIMIT ? OFFSET ?""",
         params + [limit, offset],
     ).fetchall()
     count_params = params + []
     total = conn.execute(
-        f"SELECT COUNT(*) AS n FROM posts p WHERE p.source_id = ? {tag_clause} {date_clause}",
+        f"SELECT COUNT(*) AS n FROM posts p WHERE p.source_id = ? {tag_clause} {topic_clause} {date_clause}",
         count_params,
     ).fetchone()["n"]
     return jsonify({
@@ -572,13 +581,14 @@ def api_comment_search():
     source = (request.args.get("source") or "").strip()
     offset = int(request.args.get("offset", 0))
     limit = min(int(request.args.get("limit", 50)), 200)
-    if not q:
+    author_id = (request.args.get("author_id") or "").strip() or None
+    if not q and not author_id:
         return jsonify({"comments": [], "total": 0})
     if not source:
         return jsonify({"error": "Pick an archive to search — comment search "
                                  "runs against one archive at a time."}), 400
 
-    def _where_for(platform):
+    def _where_for(platform, author_id=None):
         """Search clause + params for one source's comments.
 
         Instagram exposes a commenter handle, so matching `author_username`
@@ -588,6 +598,9 @@ def api_comment_search():
         name search silently matched nothing. Match the name for Facebook
         sources so "who commented" works there.
         """
+        if author_id:
+            # campaign review: all comments from one flagged account
+            return "c.author_id = ?", [author_id]
         if by == "text":
             return "LOWER(c.text) LIKE ?", [f"%{q.lower()}%"]
         if (platform or "").lower() == "facebook":
@@ -609,7 +622,7 @@ def api_comment_search():
 
     # the search runs inside that archive's own database file
     conn = _search_conn(source)
-    where, params = _where_for(_platform(src))
+    where, params = _where_for(_platform(src), author_id)
     rows = conn.execute(
         f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
                    p.caption AS post_caption, s.username AS source_username,
@@ -692,10 +705,40 @@ def api_post(post_id):
             (parent_external_id IS NOT NULL), created_at ASC""",
         cparams,
     ).fetchall()
+    # bot/campaign flags per comment, computed from the analysis tables
+    # (left-joined so an un-analysed archive behaves exactly as before)
+    flags = {}
+    try:
+        for r in conn.execute(
+                """SELECT m.comment_id, cc.kind FROM comment_cluster_members m
+                   JOIN comment_clusters cc ON cc.id = m.cluster_id
+                   WHERE m.comment_id IN (
+                       SELECT id FROM comments WHERE post_id = ?)""",
+                (post_id,)):
+            flags[r["comment_id"]] = "campaign"
+        flagged_authors = {r[0] for r in conn.execute(
+            """SELECT DISTINCT m.author_id FROM comment_cluster_members m
+               JOIN comments c ON c.id = m.comment_id
+               WHERE c.post_id = ? AND m.author_id IS NOT NULL""",
+            (post_id,))}
+        # author-level flag: accounts the analysis judged suspicious on their
+        # own behaviour (dup_ratio), regardless of cluster membership
+        for r in conn.execute(
+                """SELECT author_id FROM author_signals WHERE dup_ratio >= 0.5
+                   AND author_id IN (SELECT DISTINCT author_id FROM comments
+                                     WHERE post_id = ?)""",
+                (post_id,)):
+            flagged_authors.add(r[0])
+    except Exception:
+        flags, flagged_authors = {}, set()
+
     return jsonify({
         "post": _row(row),
         "media": [_row(m) for m in media],
         "comments": [_row(c) for c in comments],
+        "bot_flags": flags,
+        "flagged_authors": sorted(flagged_authors),
+        "content_tags": _content_tags(conn, post_id),
     })
 
 
@@ -709,6 +752,17 @@ def api_delete_source(source_id):
     return jsonify({"ok": True})
 
 
+def _content_tags(conn, post_id):
+    """Derived content tags (hashtags/mentions/topics from offline analysis),
+    separate from the tagged-account `tags` column refresh owns."""
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT tag, kind, label, score FROM post_tags "
+            "WHERE post_id = ? ORDER BY kind, tag", (post_id,))]
+    except Exception:
+        return []
+
+
 def _row(r):
     d = dict(r)
     for k in ("meta", "tags", "reactions"):
@@ -718,6 +772,195 @@ def _row(r):
             except Exception:
                 pass
     return d
+
+
+# ============================== offline analysis ==============================
+
+def _analysis_source(source_id):
+    conn = db.get_conn(DATA_DIR, None)
+    source = db.get_source(conn, source_id)
+    if source is None:
+        return None, None, None
+    return conn, source, db.get_conn(DATA_DIR, source_id)
+
+
+@app.post("/api/sources/<source_id>/analyze")
+def api_analyze(source_id):
+    """Start an offline analysis job. Body {"what": "tags"|"campaigns"|"all",
+    "rebuild": bool}. CPU-only, zero network requests — deliberately NOT
+    gated by the FB busy guard and never sets meta.platform, so it can run
+    alongside archive/refresh jobs."""
+    _conn, source, _sconn = _analysis_source(source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    body = request.get_json(silent=True) or {}
+    what = (body.get("what") or "all").strip()
+    if what not in ("tags", "campaigns", "all"):
+        return jsonify({"error": "what must be tags, campaigns, or all"}), 400
+    rebuild = bool(body.get("rebuild"))
+
+    def run(progress, activity, cancel, gate=None):
+        return analysis.run_analysis(
+            source_id, DATA_DIR, what=what, rebuild=rebuild,
+            progress=progress, activity=activity, cancel=cancel)
+
+    title = f"Analyze {source['name'] or source_id} — {what}"
+    jid = jobs_mgr.start_with_skip(
+        title, run, meta={"kind": "analysis", "source": source_id})
+    return jsonify({"job_id": jid, "title": title})
+
+
+@app.get("/api/analysis/tuning")
+def api_analysis_tuning_get():
+    return jsonify({"tuning": analysis.get_tuning(),
+                    "info": analysis.TUNING_INFO})
+
+
+@app.post("/api/analysis/tuning")
+def api_analysis_tuning_set():
+    body = request.get_json(silent=True) or {}
+    vals = body.get("tuning") or {}
+    try:
+        tuning = analysis.set_tuning(**vals)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"tuning": tuning})
+
+
+@app.get("/api/analysis/models")
+def api_analysis_models():
+    return jsonify({"models": analysis_models.model_status()})
+
+
+@app.post("/api/analysis/models")
+def api_analysis_models_fetch():
+    """Explicit prefetch of model files — a visible step, not a surprise
+    mid-job download. Runs synchronously; the files are ~110 MB."""
+    try:
+        result = analysis_models.ensure_models()
+    except Exception as e:
+        return jsonify({"error": f"Model download failed: {e}"}), 502
+    return jsonify({"models": result})
+
+
+@app.get("/api/sources/<source_id>/topics")
+def api_topics(source_id):
+    """Distinct topic tags with post counts, for the #topicFilter dropdown."""
+    _c, source, sconn = _analysis_source(source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    rows = sconn.execute(
+        """SELECT t.tag, t.label, COUNT(*) AS n FROM post_tags t
+           WHERE t.kind = 'topic' GROUP BY t.tag ORDER BY n DESC, t.tag""").fetchall()
+    return jsonify({"topics": [dict(r) for r in rows]})
+
+
+@app.get("/api/sources/<source_id>/clusters")
+def api_clusters(source_id):
+    """Campaign clusters: kind, size, representative text, member counts."""
+    _c, source, sconn = _analysis_source(source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    try:
+        min_authors = int(request.args.get("min_authors", 2))
+        limit = min(int(request.args.get("limit", 100)), 500)
+    except ValueError:
+        return jsonify({"error": "bad limit/min_authors"}), 400
+    kind = (request.args.get("kind") or "").strip()
+    clauses = ["author_count >= ?"]
+    params = [min_authors]
+    if kind:
+        clauses.append("kind = ?")
+        params.append(kind)
+    rows = sconn.execute(
+        f"""SELECT c.*, (SELECT COUNT(*) FROM comment_cluster_members m
+                        WHERE m.cluster_id = c.id) AS members
+           FROM comment_clusters c WHERE {' AND '.join(clauses)}
+           ORDER BY c.author_count DESC, c.comment_count DESC
+           LIMIT ?""", params + [limit]).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        # member comments inline (bounded): the panel shows who said what
+        d["members"] = [dict(m) for m in sconn.execute(
+            """SELECT cm.id, cm.text, cm.created_at, cm.author_id,
+                      cm.author_name, cm.author_username, cm.post_id
+               FROM comment_cluster_members m
+               JOIN comments cm ON cm.id = m.comment_id
+               WHERE m.cluster_id = ? ORDER BY cm.created_at LIMIT 100""",
+            (r["id"],))]
+        out.append(d)
+    return jsonify({"clusters": out})
+
+
+@app.get("/api/sources/<source_id>/authors")
+def api_authors(source_id):
+    """Author behavioural signals. min_comments is the volume floor that
+    keeps dup_ratio ranking meaningful (plan §0.12)."""
+    _c, source, sconn = _analysis_source(source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    try:
+        min_comments = max(1, int(request.args.get("min_comments", 5)))
+        limit = min(int(request.args.get("limit", 100)), 1000)
+    except ValueError:
+        return jsonify({"error": "bad limit/min_comments"}), 400
+    sort = (request.args.get("sort") or "dup_ratio").strip()
+    if sort not in ("dup_ratio", "comments", "max_text_repeats"):
+        sort = "dup_ratio"
+    rows = sconn.execute(
+        f"""SELECT * FROM author_signals WHERE comments >= ?
+           ORDER BY {sort} DESC, comments DESC LIMIT ?""",
+        (min_comments, limit)).fetchall()
+    return jsonify({"authors": [dict(r) for r in rows]})
+
+
+@app.get("/api/sources/<source_id>/flagged-comments")
+def api_flagged_comments(source_id):
+    """All comments archive-wide (this archive) judged bot/campaign:
+    members of a cross-author cluster, or by a flagged author account."""
+    _c, source, sconn = _analysis_source(source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    try:
+        offset = int(request.args.get("offset", 0))
+        limit = min(int(request.args.get("limit", 50)), 200)
+    except ValueError:
+        return jsonify({"error": "bad limit"}), 400
+    rows = sconn.execute(
+        """SELECT c.*, m.cluster_id, cc.kind AS cluster_kind,
+                  cc.representative, 'campaign' AS flag
+           FROM comment_cluster_members m
+           JOIN comments c ON c.id = m.comment_id
+           JOIN comment_clusters cc ON cc.id = m.cluster_id
+           WHERE c.post_id IN (SELECT id FROM posts)
+           ORDER BY c.created_at DESC LIMIT ? OFFSET ?""",
+        (limit, offset)).fetchall()
+    total = sconn.execute(
+        """SELECT COUNT(*) AS n FROM comment_cluster_members m
+           JOIN comments c ON c.id = m.comment_id""").fetchone()["n"]
+    return jsonify({"comments": [_row(r) for r in rows], "total": total})
+
+
+@app.get("/api/authors/<path:author_id>/comments")
+def api_author_comments(author_id):
+    """Every comment by one author across the archive — the verification view
+    for a flagged account ('83 comments, 2 unique texts')."""
+    # author ids are like 'fb:123' / 'ig:456'; the owning source shares the prefix
+    prefix = author_id.split(":")[0]
+    platform_prefix = "fb" if prefix == "fb" else "ig"
+    hits = []
+    for s in db.list_sources(DATA_DIR):
+        if not s["id"].startswith(platform_prefix + ":"):
+            continue
+        sconn = db.get_conn(DATA_DIR, s["id"])
+        rows = sconn.execute(
+            """SELECT c.*, ? AS source_id, ? AS source_name FROM comments c
+               WHERE c.author_id = ? ORDER BY c.created_at DESC LIMIT 500""",
+            (s["id"], s["name"], author_id)).fetchall()
+        hits.extend(_row(r) for r in rows)
+    hits.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    return jsonify({"comments": hits[:500], "total": len(hits)})
 
 
 if __name__ == "__main__":

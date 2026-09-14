@@ -93,6 +93,9 @@
     </form>
     <div id="commentResults" class="comment-results hidden"></div>
     <div id="sourceList" class="source-list"></div>
+    <button id="openCampaigns" class="secondary" title="Review bot/campaign analysis">
+      Campaigns panel →
+    </button>
   </section>
 
   <section id="posts" class="card hidden">
@@ -100,6 +103,9 @@
     <div class="post-controls">
       <select id="tagFilter" title="Filter posts by tagged account">
         <option value="">All tags</option>
+      </select>
+      <select id="topicFilter" title="Filter posts by topic (offline analysis)">
+        <option value="">All topics</option>
       </select>
       <select id="sortOrder" title="Sort posts">
         <option value="newest">Newest first</option>
@@ -131,9 +137,25 @@
     <div id="postGrid" class="post-grid"></div>
     <div id="loadMoreWrap" class="center hidden"><button id="loadMore">Load more</button></div>
   </section>
-</main>
+</main>  <section id="campaigns" class="card hidden">
+    <h2>Campaigns</h2>
+    <p class="hint">Offline analysis of archived comments: cross-account duplicate
+      rings (potential campaigns) and author behaviour signals (potential bots).
+      Nothing is hidden or deleted based on these flags — they are review aids.</p>
+    <div class="campaign-tabs">
+      <button id="campTabClusters" class="secondary">Clusters</button>
+      <button id="campTabAccounts" class="secondary">Accounts</button>
+      <button id="campTabFlagged" class="secondary">Flagged comments</button>
+      <select id="campSource" title="Which archive to analyse"></select>
+      <span class="spacer"></span>
+      <label class="check" title="Ignore authors with fewer comments than this">
+        min comments <input id="campMinComments" type="number" min="1" max="500" value="5" class="num">
+      </label>
+    </div>
+    <div id="campBody" class="campaign-body"></div>
+  </section>
 
-<div id="modal" class="modal hidden">
+  <div id="modal" class="modal hidden">
   <div class="modal-backdrop" data-close></div>
   <div class="modal-body">
     <button class="modal-close" data-close>&times;</button>

@@ -205,6 +205,100 @@ FULL_SCHEMA = """
 
         CREATE INDEX IF NOT EXISTS idx_posts_source ON posts (source_id, taken_at DESC);
         CREATE INDEX IF NOT EXISTS idx_comments_post ON comments (post_id, created_at ASC);
+
+        -- ===================== offline analysis (derived) =====================
+        -- These tables hold ONLY derived analysis results. The archive and
+        -- refresh paths never read or write them, and posts.tags must never
+        -- be used for content tags: upsert_post overwrites that column on
+        -- every refresh (and Instagram already stores tagged accounts there).
+
+        CREATE TABLE IF NOT EXISTS post_embeddings (
+            post_id          TEXT PRIMARY KEY REFERENCES posts(id),
+            model            TEXT NOT NULL,
+            dim              INTEGER NOT NULL,
+            vec              BLOB NOT NULL,      -- float32 LE, L2-normalised
+            caption_sha256   TEXT NOT NULL,      -- re-embed only on change
+            analysis_version TEXT NOT NULL,
+            computed_at      TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS post_tags (
+            post_id          TEXT NOT NULL REFERENCES posts(id),
+            tag              TEXT NOT NULL,
+            kind             TEXT NOT NULL,      -- 'hashtag' | 'mention' | 'topic'
+            label            TEXT,
+            score            REAL,               -- cosine to centroid (NULL for hashtag/mention)
+            cluster_id       INTEGER,
+            analysis_version TEXT NOT NULL,
+            computed_at      TEXT,
+            PRIMARY KEY (post_id, kind, tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_post_tags_kind ON post_tags (kind, tag);
+        CREATE INDEX IF NOT EXISTS idx_post_tags_post ON post_tags (post_id);
+
+        CREATE TABLE IF NOT EXISTS post_clusters (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            analysis_version TEXT NOT NULL,
+            cluster_key      TEXT NOT NULL,      -- stable signature across reruns
+            label            TEXT,               -- c-TF-IDF derived
+            terms            TEXT,               -- JSON: [{term, score}]
+            size             INTEGER NOT NULL,
+            centroid         BLOB,
+            cut_height       REAL,
+            updated_at       TEXT,
+            UNIQUE (cluster_key, analysis_version)
+        );
+
+        CREATE TABLE IF NOT EXISTS comment_text_index (
+            comment_id       TEXT PRIMARY KEY REFERENCES comments(id),
+            norm_text        TEXT NOT NULL,
+            text_sha256      TEXT NOT NULL,      -- guard: upsert_comment mutates text
+            token_count      INTEGER NOT NULL,
+            char_len         INTEGER NOT NULL,
+            eligible         INTEGER NOT NULL,   -- 0 = failed a gate
+            analysis_version TEXT NOT NULL,
+            computed_at      TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_cti_sha  ON comment_text_index (text_sha256);
+        CREATE INDEX IF NOT EXISTS idx_cti_elig ON comment_text_index (eligible, token_count);
+
+        CREATE TABLE IF NOT EXISTS comment_clusters (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind             TEXT NOT NULL,      -- 'exact'|'shingle'|'charngram'|'crossencoder'|'boilerplate'
+            representative   TEXT NOT NULL,      -- a real comment text, not a template
+            author_count     INTEGER NOT NULL,
+            comment_count    INTEGER NOT NULL,
+            score_min        REAL,
+            score_max        REAL,
+            analysis_version TEXT NOT NULL,
+            updated_at       TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS comment_cluster_members (
+            cluster_id  INTEGER NOT NULL REFERENCES comment_clusters(id),
+            comment_id  TEXT NOT NULL REFERENCES comments(id),
+            author_id   TEXT,
+            post_id     TEXT,
+            score       REAL,
+            PRIMARY KEY (cluster_id, comment_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ccm_author ON comment_cluster_members (author_id);
+
+        CREATE TABLE IF NOT EXISTS author_signals (
+            author_id        TEXT PRIMARY KEY,
+            author_name      TEXT,
+            comments         INTEGER NOT NULL,
+            distinct_posts   INTEGER NOT NULL,
+            distinct_texts   INTEGER NOT NULL,
+            dup_ratio        REAL,               -- 1 - distinct_texts/comments
+            max_text_repeats INTEGER NOT NULL,
+            url_comments     INTEGER NOT NULL,
+            cluster_reach    INTEGER NOT NULL,
+            first_seen       TEXT,
+            last_seen        TEXT,
+            analysis_version TEXT,
+            computed_at      TEXT
+        );
 """
 
 

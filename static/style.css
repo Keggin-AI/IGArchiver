@@ -353,3 +353,61 @@ select.comment-sort:focus { outline: none; border-color: var(--accent); }
   box-shadow: 0 4px 18px rgba(0,0,0,.5);
 }
 .info:hover::after, .info:focus::after { opacity: 1; }
+
+/* derived topic pills in the post modal (offline analysis) — visually
+   distinct from tagged-account pills */
+.topic-pill {
+  background: rgba(52, 152, 219, 0.15);
+  border: 1px solid rgba(52, 152, 219, 0.5);
+}
+.topic-pill[style] { cursor: pointer; }
+
+/* campaigns panel */
+.campaign-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.campaign-tabs .num { width: 64px; }
+.campaign-body { max-height: 480px; overflow-y: auto; }
+.cluster-card {
+  border: 1px solid rgba(192, 57, 43, 0.35);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.cluster-head { margin-bottom: 4px; }
+.cluster-kind {
+  color: #c0392b;
+  font-size: 11px;
+  font-weight: 600;
+}
+.author-table { width: 100%; border-collapse: collapse; }
+.author-table th, .author-table td {
+  text-align: left;
+  padding: 4px 8px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  font-size: 13px;
+}
+.author-table th { font-size: 11px; text-transform: uppercase; opacity: 0.7; }
+.author-table td.clickable { cursor: pointer; text-decoration: underline dotted; }
+.author-table tr.suspicious { background: rgba(192, 57, 43, 0.08); }
+.flagged-comment { border-left: 2px solid #c0392b; }
+.who.flagged-author { text-decoration: underline dotted; cursor: pointer; }
+
+/* bot/campaign flag pill on comments (offline analysis) */
+.bot-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #c0392b;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  vertical-align: middle;
+  cursor: help;
+}

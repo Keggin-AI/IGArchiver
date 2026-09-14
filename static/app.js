@@ -60,6 +60,7 @@ const state = {
   currentSource: null,
   postsOffset: 0,
   tagFilter: "",
+  topicFilter: "",
   commentSort: "oldest",
   selectedPosts: new Set(),   // post ids checked for selective refresh
   selectionActive: false,     // true once the user unchecks the All toggle
@@ -496,6 +497,17 @@ function syncCommentScope() {
   if (pick) sel.value = pick;
   const none = state.sources.length === 0;
   sel.disabled = none;
+  // campaigns panel shares the same picker list
+  const cs = $("#campSource");
+  cs.innerHTML = "";
+  state.sources.forEach((s) => {
+    const o = document.createElement("option");
+    o.value = s.id;
+    o.textContent = (s.name || s.username || s.id);
+    cs.appendChild(o);
+  });
+  if (pick) cs.value = pick;
+  cs.disabled = none;
   $("#commentSearch").disabled = none;
   $("#commentSearch").placeholder = none
     ? "Archive something first"
@@ -677,6 +689,17 @@ function renderSources() {
       actions.append(btnMedia);
     }
 
+    // Tag posts: offline analysis (Tier 0 hashtags + model topics when the
+    // model is downloaded). All platforms — every archive has captions.
+    const btnAnalyze = document.createElement("button");
+    btnAnalyze.className = "secondary";
+    btnAnalyze.textContent = "Analyze";
+    btnAnalyze.title = "Offline analysis: tag posts, cluster topics, scan comments for bot campaigns";
+    btnAnalyze.addEventListener("click", (e) => {
+      e.stopPropagation();
+      analyzeSource(s.id);
+    });
+
     const btnDel = document.createElement("button");
     btnDel.className = "danger";
     btnDel.textContent = "×";
@@ -686,7 +709,7 @@ function renderSources() {
       deleteSource(s.id);
     });
 
-    actions.append(btnView, btnRefresh, btnDel);
+    actions.append(btnView, btnRefresh, btnAnalyze, btnDel);
     card.append(avatar, info, stats, actions);
     card.addEventListener("click", () => openSource(s.id));
     list.appendChild(card);
@@ -700,6 +723,26 @@ async function refreshSource(sourceId) {
       body: JSON.stringify({ source_id: sourceId }),
     });
     toast("Refresh started");
+    watchJob(d.job_id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function analyzeSource(sourceId) {
+  if (!confirm(
+    "Run offline analysis on this archive?\n\n" +
+    "Tags: hashtags/mentions now; topic clusters after the model is " +
+    "downloaded (Settings → Analysis models).\n" +
+    "Campaigns: scan comments for bot rings + author signals.\n\n" +
+    "CPU-only, no requests — safe to run alongside archiving.",
+  )) return;
+  try {
+    const d = await api(`/api/sources/${encodeURIComponent(sourceId)}/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ what: "all" }),
+    });
+    toast("Analysis started");
     watchJob(d.job_id);
   } catch (e) {
     toast(e.message, true);
@@ -749,6 +792,7 @@ function openSource(sourceId) {
   const s = state.sources.find((x) => x.id === sourceId);
   $("#postsTitle").textContent = (s ? s.name + " — " : "") + "Posts";
   $("#tagFilter").value = "";
+  $("#topicFilter").value = "";
   $("#sortOrder").value = "newest";
   $("#dateMode").value = "all";
   $("#dateA").value = "";
@@ -758,6 +802,7 @@ function openSource(sourceId) {
   updateSelectionUi();
   $("#posts").classList.remove("hidden");
   loadTagFilter(sourceId);
+  loadTopicFilter(sourceId);
   loadPosts(sourceId, true);
 }
 
@@ -789,21 +834,50 @@ async function loadPosts(sourceId, reset) {
   }
   try {
     const tag = state.tagFilter ? "&tag=" + encodeURIComponent(state.tagFilter) : "";
+    const topic = state.topicFilter ? "&topic=" + encodeURIComponent(state.topicFilter) : "";
     const sort = "&sort=" + encodeURIComponent($("#sortOrder").value || "newest");
     const dates = dateParams();
     const ds = dates.toString() ? "&" + dates.toString() : "";
-    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${sort}${ds}`);
+    const d = await api(`/api/posts?source=${encodeURIComponent(sourceId)}&offset=${state.postsOffset}${tag}${topic}${sort}${ds}`);
     renderPosts(d.posts);
     state.postsOffset += d.posts.length;
     $("#loadMoreWrap").classList.toggle("hidden", state.postsOffset >= d.total);
     let label = `${d.total} post${d.total === 1 ? "" : "s"}`;
     if (state.tagFilter) label += " with this tag";
+    if (state.topicFilter) label += " in this topic";
     if (dates.toString()) label += " in range";
     $("#postCount").textContent = label;
   } catch (e) {
     toast(e.message, true);
   }
 }
+
+async function loadTopicFilter(sourceId) {
+  const sel = $("#topicFilter");
+  try {
+    const d = await api("/api/sources/" + encodeURIComponent(sourceId) + "/topics");
+    const current = state.topicFilter || "";
+    sel.innerHTML = '<option value="">All topics</option>';
+    (d.topics || []).forEach((t) => {
+      const opt = document.createElement("option");
+      opt.value = t.tag;
+      opt.textContent = `${t.label || t.tag} (${t.n ?? t.count ?? 0})`;
+      opt.title = t.tag;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    if (sel.value !== current) {
+      sel.value = "";
+      state.topicFilter = "";
+    }
+    sel.classList.toggle("hidden", !(d.topics || []).length);
+  } catch (e) { sel.classList.add("hidden"); }
+}
+
+$("#topicFilter").addEventListener("change", () => {
+  state.topicFilter = $("#topicFilter").value;
+  if (state.currentSource) loadPosts(state.currentSource, true);
+});
 
 $("#tagFilter").addEventListener("change", () => {
   state.tagFilter = $("#tagFilter").value;
@@ -1069,6 +1143,35 @@ function renderModalContent(d) {
   });
   if (!tags.children.length) tags.classList.add("hidden");
 
+  // content tags from offline analysis (hashtags/mentions/topics) — a
+  // separate pill row, visually and semantically distinct from tagged accounts
+  const ct = (d.content_tags || []);
+  let ctRow = null;
+  if (ct.length) {
+    ctRow = document.createElement("div");
+    ctRow.className = "tags content-tags";
+    ct.forEach((t) => {
+      const pill = document.createElement("span");
+      pill.className = "tag-pill topic-pill";
+      const prefix = t.kind === "mention" ? "@" : t.kind === "hashtag" ? "#" : "◈ ";
+      pill.textContent = prefix + (t.label || t.tag);
+      if (t.kind === "topic") {
+        pill.title = "Topic cluster" + (t.score != null ? ` (match ${(t.score * 100).toFixed(0)}%)` : "")
+          + " — click to browse this topic";
+        pill.style.cursor = "pointer";
+        pill.addEventListener("click", () => {
+          $("#modal").classList.add("hidden");
+          state.topicFilter = t.tag;
+          $("#topicFilter").value = t.tag;
+          loadPosts(state.currentSource, true);
+        });
+      } else {
+        pill.title = t.kind + " (extracted from caption)";
+      }      ctRow.appendChild(pill);
+    });
+  }
+
+
   // media integrity: source URL + content hash per file
   const integrity = document.createElement("details");
   integrity.className = "integrity";
@@ -1170,6 +1273,26 @@ function renderModalContent(d) {
       const who = document.createElement("span");
       who.className = "who";
       who.textContent = c.author_name || c.author_username || "?";
+      // bot/campaign flag: red pill next to the name. "Potential Campaign"
+      // when the comment sits in a cross-author duplicate ring; "Potential
+      // Bot" when the author's own behaviour (dup_ratio) is suspicious.
+      const flag = (d.bot_flags || {})[c.id]
+        || (((d.flagged_authors || []).includes(c.author_id)) ? "bot" : null);
+      if (flag) {
+        const pill = document.createElement("span");
+        pill.className = "bot-pill";
+        pill.textContent = flag === "campaign" ? "Potential Campaign" : "Potential Bot";
+        pill.title = "Flagged by offline analysis — review before trusting";
+        div.appendChild(pill);
+      }
+      // flagged authors are clickable: show their entire comment history in
+      // this archive so you can verify "100+ comments, 2 unique texts" by eye
+      if (flag && c.author_id) {
+        who.classList.add("flagged-author");
+        who.title = "View all comments from this account in this archive";
+        who.style.cursor = "pointer";
+        who.addEventListener("click", () => showAuthorHistory(c.author_id, c.author_name || c.author_username || c.author_id, d.post.source_id));
+      }
       if (c.author_username) {
         const handle = document.createElement("a");
         handle.className = "handle";
@@ -1214,7 +1337,187 @@ function renderModalContent(d) {
   };
   renderThread();
 
-  box.append(head, strip, caption, metaGrid, tags, integrity, comments);
+  box.append(head, strip, caption, metaGrid, tags);
+  if (ctRow) box.appendChild(ctRow);   // derived pills after tagged accounts
+  box.append(integrity, comments);
+}
+
+// ---------- campaigns panel ----------
+let campTab = "clusters";
+
+function openCampaignsPanel() {
+  $("#campaigns").classList.remove("hidden");
+  $("#campaigns").scrollIntoView({ behavior: "smooth" });
+  syncCommentScope();  // keeps #campSource in sync too
+  loadCampaignTab();
+}
+
+$("#openCampaigns").addEventListener("click", openCampaignsPanel);
+[["#campTabClusters", "clusters"], ["#campTabAccounts", "accounts"],
+ ["#campTabFlagged", "flagged"]].forEach(([id, t]) => {
+  $(id).addEventListener("click", () => { campTab = t; loadCampaignTab(); });
+});
+$("#campSource").addEventListener("change", loadCampaignTab);
+$("#campMinComments").addEventListener("change", () => {
+  if (campTab === "accounts") loadCampaignTab();
+});
+
+function loadCampaignTab() {
+  const body = $("#campBody");
+  body.innerHTML = "<div class='status-line'>Loading…</div>";
+  const src = $("#campSource").value;
+  if (!src) { body.innerHTML = "<div class='status-line'>Archive something first.</div>"; return; }
+  const sid = encodeURIComponent(src);
+  if (campTab === "clusters") {
+    api(`/api/sources/${sid}/clusters?limit=100`).then(renderClusters).catch(e => {
+      body.innerHTML = ""; toast(e.message, true);
+    });
+  } else if (campTab === "accounts") {
+    const mc = $("#campMinComments").value || 5;
+    api(`/api/sources/${sid}/authors?min_comments=${mc}&sort=dup_ratio`).then(renderAuthors)
+      .catch(e => { body.innerHTML = ""; toast(e.message, true); });
+  } else {
+    // flagged comments: the dedicated archive-wide endpoint, newest first
+    api(`/api/sources/${sid}/flagged-comments?limit=200`).then((d) => {
+      body.innerHTML = "";
+      const list = document.createElement("div");
+      list.className = "flagged-list";
+      (d.comments || []).forEach((m) => list.appendChild(flaggedRow(m)));
+      if (!list.children.length) {
+        body.innerHTML = "<div class='status-line'>No flagged comments — run Analyze first.</div>";
+      } else {
+        const cap = document.createElement("div");
+        cap.className = "status-line";
+        cap.textContent = `${d.total} flagged comment(s) archive-wide`;
+        body.append(cap, list);
+      }
+    }).catch(e => { body.innerHTML = ""; toast(e.message, true); });
+  }
+}
+
+function flaggedRow(m) {
+  const div = document.createElement("div");
+  div.className = "comment flagged-comment";
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = m.author_name || m.author_username || m.author_id || "?";
+  const pill = document.createElement("span");
+  pill.className = "bot-pill";
+  pill.textContent = "Potential Campaign";
+  const when = document.createElement("span");
+  when.className = "when";
+  when.textContent = fmtDate(m.created_at);
+  const txt = document.createElement("div");
+  txt.className = "txt";
+  txt.textContent = m.text || "";
+  div.append(who, pill, when, txt);
+  return div;
+}
+
+function renderClusters(d) {
+  const body = $("#campBody");
+  body.innerHTML = "";
+  const cls = d.clusters || [];
+  if (!cls.length) {
+    body.innerHTML = "<div class='status-line'>No duplicate clusters found — run Analyze first.</div>";
+    return;
+  }
+  cls.forEach((c) => {
+    const div = document.createElement("div");
+    div.className = "cluster-card";
+    const head = document.createElement("div");
+    head.className = "cluster-head";
+    head.innerHTML = `<b>${esc(c.author_count)}</b> account(s) · <b>${esc(c.comment_count)}</b> comment(s)`
+      + ` <span class='cluster-kind'>[${esc(c.kind)}]</span>`;
+    const rep = document.createElement("div");
+    rep.className = "txt";
+    rep.textContent = "“" + (c.representative || "") + "”";
+    const members = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = `${(c.members || []).length} member comment(s)`;
+    members.appendChild(sum);
+    (c.members || []).forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "comment";
+      const who = document.createElement("span");
+      who.className = "who";
+      who.textContent = m.author_name || m.author_username || m.author_id || "?";
+      const txt = document.createElement("div");
+      txt.className = "txt";
+      txt.textContent = m.text || "";
+      row.append(who, txt);
+      members.appendChild(row);
+    });
+    div.append(head, rep, members);
+    body.appendChild(div);
+  });
+}
+
+function renderAuthors(d) {
+  const body = $("#campBody");
+  body.innerHTML = "";
+  const authors = d.authors || [];
+  if (!authors.length) {
+    body.innerHTML = "<div class='status-line'>No author signals — run Analyze first.</div>";
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "author-table";
+  table.innerHTML = "<thead><tr><th>Author</th><th>Comments</th><th>Posts</th>"
+    + "<th>Distinct texts</th><th>Dup ratio</th><th>Max repeats</th></tr></thead>";
+  const tb = document.createElement("tbody");
+  authors.forEach((a) => {
+    const tr = document.createElement("tr");
+    const suspicious = (a.dup_ratio || 0) >= 0.5 && a.comments >= 5;
+    if (suspicious) tr.className = "suspicious";
+    const name = a.author_name || a.author_username || a.author_id;
+    const tdName = document.createElement("td");
+    tdName.textContent = name;
+    tdName.className = "clickable";
+    tdName.title = "View all comments from this account";
+    tdName.addEventListener("click", () => showAuthorHistory(a.author_id, name, $("#campSource").value));
+    const cells = [a.comments, a.distinct_posts, a.distinct_texts,
+                   (a.dup_ratio != null ? a.dup_ratio.toFixed(2) : "—"), a.max_text_repeats];
+    tr.appendChild(tdName);
+    cells.forEach((v) => {
+      const td = document.createElement("td");
+      td.textContent = v;
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  });
+  table.appendChild(tb);
+  body.appendChild(table);
+}
+
+async function showAuthorHistory(authorId, name, srcOverride) {
+  // explicit source wins (post modal knows which archive it came from);
+  // fall back to the campaigns picker, then the comment-search scope
+  const src = srcOverride || $("#campSource").value || $("#commentSearchScope").value;
+  if (!src) return;
+  const d = await api(`/api/comments/search?source=${encodeURIComponent(src)}`
+    + `&author_id=${encodeURIComponent(authorId)}&limit=200`);
+  const box = $("#modalContent");
+  box.innerHTML = "";
+  const h2 = document.createElement("h2");
+  h2.textContent = `Comments from ${name} (${d.total})`;
+  box.appendChild(h2);
+  const list = document.createElement("div");
+  list.className = "comments";
+  (d.comments || []).forEach((c) => {
+    const div = document.createElement("div");
+    div.className = "comment";
+    const when = document.createElement("span");
+    when.className = "when";
+    when.textContent = fmtDate(c.created_at);
+    const txt = document.createElement("div");
+    txt.className = "txt";
+    txt.textContent = c.text || "";
+    div.append(when, txt);
+    list.appendChild(div);
+  });
+  box.appendChild(list);
+  $("#modal").classList.remove("hidden");
 }
 
 // ---------- modal close ----------
