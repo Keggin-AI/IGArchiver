@@ -8,11 +8,29 @@ Everything (database, media files, sessions) lives under ./data.
 """
 
 import json
+import logging
 import os
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
 from archivr import db, fb, ig, jobs
+
+# The archivers log useful operational detail at INFO — which post was
+# skipped as already complete, when the Facebook throttle slows itself down
+# or probes back up, when a cooldown is restored after a restart. Nothing
+# configured logging before, so every one of those lines was dropped and the
+# only visible symptom of a throttled run was a progress bar that sat still.
+# Own handler + propagate=False so this never interferes with werkzeug's own
+# request logging.
+_log = logging.getLogger("igarchive")
+if not _log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S"))
+    _log.addHandler(_h)
+    _log.setLevel(logging.INFO)
+    _log.propagate = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -115,6 +133,38 @@ def api_fb_pages():
 
 # ============================== jobs ==============================
 
+def _fb_busy_response(platform: str):
+    """Refuse a second concurrent Facebook job, or one started mid-cooldown.
+
+    Facebook's logged-out limiter is one request budget per IP and its
+    cooldown gate is process-wide, so a second job parks in the wait the first
+    job armed — an archive started while a refresh sweep is mid-flight sits at
+    "walking feed…" from its first second, which looks exactly like a hang.
+    Answering with the reason is friendlier than a frozen progress bar.
+    Returns a (response, status) tuple to return, or None to proceed.
+    """
+    if platform != "facebook":
+        return None
+    busy = jobs_mgr.running_platform("facebook")
+    if busy:
+        return jsonify({"error": (
+            f"A Facebook job is already running — {busy.get('title')} "
+            f"({busy.get('message')}). Facebook's rate limit is shared by "
+            f"everything from this machine, so two jobs at once just park each "
+            f"other. Cancel it or wait for it to finish.")}), 409
+    try:
+        from archivr.fb import FB_COOLDOWN
+        left = int(FB_COOLDOWN.state().get("seconds_left") or 0)
+    except Exception:
+        left = 0
+    if left > 30:
+        return jsonify({"error": (
+            f"Facebook is rate-limiting this IP — {left // 60}m"
+            f" {left % 60:02d}s of cooldown left. Starting now would just park "
+            f"the run in that wait; try again when it lifts.")}), 429
+    return None
+
+
 @app.post("/api/archive")
 def api_archive():
     body = request.get_json(silent=True) or {}
@@ -129,19 +179,26 @@ def api_archive():
         return jsonify({"error": "identifier is required"}), 400
     amount = max(0, min(amount, 100000))
 
+    blocked = _fb_busy_response(platform)
+    if blocked:
+        return blocked
+
     if platform == "instagram":
-        def run(progress, activity, cancel):
+        def run(progress, activity, cancel, gate=None):
             return ig_archiver.archive_user(identifier, amount, progress,
                                             guest=guest, activity=activity,
                                             cancel=cancel)
         title = f"Archive Instagram @{identifier}" + (" (guest)" if guest else "")
     else:
-        def run(progress, activity, cancel):
+        def run(progress, activity, cancel, gate=None):
             return fb_archiver.archive_page(identifier, amount, progress,
-                                            activity=activity, cancel=cancel)
-        title = f"Archive Facebook page {identifier}"
+                                            activity=activity, cancel=cancel,
+                                            guest=guest)
+        title = f"Archive Facebook page {identifier}" \
+            + (" (guest)" if guest else "")
 
-    jid = jobs_mgr.start(title, run)
+    jid = jobs_mgr.start_with_skip(title, run,
+                                  meta={"platform": platform})
     return jsonify({"job_id": jid, "title": title})
 
 
@@ -158,20 +215,67 @@ def api_refresh():
     only = body.get("only") or []
     exclude = body.get("exclude") or []
 
+    blocked = _fb_busy_response(source["platform"])
+    if blocked:
+        return blocked
+
     if source["platform"] == "instagram":
-        def run(progress, activity, cancel):
+        def run(progress, activity, cancel, gate=None):
             return ig_archiver.refresh_user(source_id, progress, activity=activity,
                                             cancel=cancel,
                                             only=only, exclude=exclude)
     else:
-        def run(progress, activity, cancel):
+        def run(progress, activity, cancel, gate=None):
             return fb_archiver.refresh_page(source_id, progress, activity=activity,
-                                            cancel=cancel)
+                                            cancel=cancel,
+                                            only=only, exclude=exclude)
     title = f"Refresh {source['name'] or source_id}"
     n = len(only) if only else None
     if only:
         title += f" ({len(only)} selected)"
-    jid = jobs_mgr.start(title, run)
+    jid = jobs_mgr.start_with_skip(title, run,
+                                  meta={"platform": source["platform"]})
+    return jsonify({"job_id": jid, "title": title})
+
+
+@app.post("/api/sources/<source_id>/repair-media")
+def api_repair_media(source_id):
+    """Re-fetch media for archived posts that hold no usable file.
+
+    Refresh cannot reach these: it only hands the media step the newest posts
+    the feed walk returns, so a post archived without media stays that way
+    however often it is refreshed — and integrity.verify_source cannot see it
+    either, since it only inspects rows that already exist. This is the
+    explicit pass that walks the feed far enough back to re-fetch them.
+
+    `max_posts` bounds the walk, for a first look before committing to the
+    whole page. `only` restricts it to specific post ids.
+    """
+    conn = db.get_conn(DATA_DIR, None)
+    source = db.get_source(conn, source_id)
+    if source is None:
+        return jsonify({"error": "Source not found"}), 404
+    if source["platform"] != "facebook":
+        return jsonify({"error": "Media repair is Facebook-only"}), 400
+    blocked = _fb_busy_response(source["platform"])
+    if blocked:
+        return blocked
+    body = request.get_json(silent=True) or {}
+    try:
+        max_posts = int(body.get("max_posts") or 0)
+    except (TypeError, ValueError):
+        max_posts = 0
+    only = body.get("only") or []
+
+    def run(progress, activity, cancel, gate=None):
+        return fb_archiver.repair_media(source_id, progress,
+                                        activity=activity, cancel=cancel,
+                                        max_posts=max_posts, only=only)
+
+    title = f"Repair media — {source['name'] or source_id}"
+    if max_posts:
+        title += f" (first {max_posts} posts)"
+    jid = jobs_mgr.start_with_skip(title, run, meta={"platform": "facebook"})
     return jsonify({"job_id": jid, "title": title})
 
 
@@ -180,7 +284,20 @@ def api_job(jid):
     job = jobs_mgr.get(jid)
     if job is None:
         return jsonify({"error": "Job not found"}), 404
-    return jsonify(job)
+    payload = dict(job)
+    # expose the FB rate-limit cooldown gate + the tuned shared request rate
+    # so the UI can show why a job appears frozen (workers park in the gate
+    # during cooldown) and that the pacing is self-tuning rather than stuck.
+    # Only for Facebook jobs — these are process-wide, and showing "Facebook
+    # pacing" on an Instagram archive would be nonsense.
+    if (job.get("meta") or {}).get("platform") == "facebook":
+        try:
+            from archivr.fb import FB_COOLDOWN, FB_THROTTLE
+            payload["fb_cooldown"] = FB_COOLDOWN.state()
+            payload["fb_throttle"] = FB_THROTTLE.state()
+        except Exception:
+            pass
+    return jsonify(payload)
 
 
 @app.post("/api/jobs/<jid>/cancel")
@@ -188,6 +305,35 @@ def api_job_cancel(jid):
     if not jobs_mgr.cancel(jid):
         return jsonify({"error": "Job not found or not running"}), 404
     return jsonify({"ok": True})
+
+
+@app.post("/api/jobs/<jid>/rerun")
+def api_job_rerun(jid):
+    """Re-archive the posts a finished job failed on or the watchdog
+    auto-skipped (FB guest runs record failed/skipped post ids)."""
+    job = jobs_mgr.get(jid)
+    if job is None:
+        return jsonify({"error": "Job not found"}), 404
+    result = job.get("result") or {}
+    failed = list(result.get("failed_posts") or [])
+    skipped = jobs_mgr.skipped_items(jid)
+    ids = sorted(set(failed)
+                 | {str(s).replace("c", "", 1) if str(s).startswith("c") else str(s)
+                    for s in skipped})
+    # keep only fb post ids (skip records can carry c-prefixed comment-sweep ids)
+    ids = [i for i in ids if i.isdigit()]
+    if not ids:
+        return jsonify({"error": "No failed posts recorded for this job"}), 400
+    source_id = result.get("source_id")
+    if not source_id:
+        return jsonify({"error": "Job result has no source"}), 400
+
+    def run(progress, activity, cancel, gate=None):
+        return fb_archiver.rerun_failed(source_id, ids, progress,
+                                        activity=activity, cancel=cancel)
+    title = f"Rerun {len(ids)} failed post(s)"
+    rid = jobs_mgr.start_with_skip(title, run, meta={"platform": "facebook"})
+    return jsonify({"job_id": rid, "title": title, "posts": ids})
 
 
 @app.post("/api/posts/<post_id>/refresh")
@@ -208,6 +354,10 @@ def api_post_refresh(post_id):
     if row is None:
         return jsonify({"error": "Post not found"}), 404
 
+    blocked = _fb_busy_response(row["platform"])
+    if blocked:
+        return blocked
+
     if row["platform"] == "instagram":
         pk = row["id"].split(":", 1)[1]
 
@@ -220,7 +370,7 @@ def api_post_refresh(post_id):
             return fb_archiver.refresh_post(row["source_id"], row["id"], progress,
                                             activity=activity, cancel=cancel)
         title = f"Refresh post {post_id}"
-    jid = jobs_mgr.start(title, run)
+    jid = jobs_mgr.start(title, run, meta={"platform": row["platform"]})
     return jsonify({"job_id": jid, "title": title})
 
 
@@ -410,8 +560,13 @@ def api_posts():
 
 @app.get("/api/comments/search")
 def api_comment_search():
-    """Search comments across the whole archive. by=username matches the
-    commenter's handle; by=text searches comment body; q is the term."""
+    """Search comments in ONE archive. `source` is required: each source has
+    its own database file, and a search is a per-archive question.
+
+    `by=username` matches the commenter — the handle on Instagram, the display
+    name on Facebook, since that is the only identifier the logged-out payload
+    carries. `by=text` searches the comment body. `q` is the term.
+    """
     q = (request.args.get("q") or "").strip()
     by = (request.args.get("by") or "username").strip()
     source = (request.args.get("source") or "").strip()
@@ -419,62 +574,63 @@ def api_comment_search():
     limit = min(int(request.args.get("limit", 50)), 200)
     if not q:
         return jsonify({"comments": [], "total": 0})
-    if by == "username":
-        where, param = "LOWER(c.author_username) LIKE ?", f"%{q.lower()}%"
-    else:
-        where, param = "LOWER(c.text) LIKE ?", f"%{q.lower()}%"
+    if not source:
+        return jsonify({"error": "Pick an archive to search — comment search "
+                                 "runs against one archive at a time."}), 400
+
+    def _where_for(platform):
+        """Search clause + params for one source's comments.
+
+        Instagram exposes a commenter handle, so matching `author_username`
+        was enough there and is left exactly as it was. The logged-out
+        Facebook payload carries no handle at all — validated 2026-09-13:
+        0 of 68,586 comment rows had one — only a display name, so a Facebook
+        name search silently matched nothing. Match the name for Facebook
+        sources so "who commented" works there.
+        """
+        if by == "text":
+            return "LOWER(c.text) LIKE ?", [f"%{q.lower()}%"]
+        if (platform or "").lower() == "facebook":
+            return ("(LOWER(c.author_username) LIKE ? "
+                    "OR LOWER(c.author_name) LIKE ?)",
+                    [f"%{q.lower()}%"] * 2)
+        return "LOWER(c.author_username) LIKE ?", [f"%{q.lower()}%"]
 
     def _search_conn(sid):
         return db.get_conn(DATA_DIR, sid) if sid else None
 
-    if source:
-        # single-source search runs inside that source's own DB
-        conn = _search_conn(source)
-        rows = conn.execute(
-            f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
-                       p.caption AS post_caption, s.username AS source_username,
-                       s.name AS source_name
-                FROM comments c
-                JOIN posts p ON p.id = c.post_id
-                JOIN sources s ON s.id = p.source_id
-                WHERE {where}
-                ORDER BY c.created_at DESC
-                LIMIT ? OFFSET ?""",
-            [param, limit, offset],
-        ).fetchall()
-        total = conn.execute(
-            f"""SELECT COUNT(*) AS n FROM comments c
-                JOIN posts p ON p.id = c.post_id
-                WHERE {where}""",
-            (param,),
-        ).fetchone()["n"]
-    else:
-        # global search: query every source DB and merge results
-        hits = []
-        total = 0
-        for s in db.list_sources(DATA_DIR):
-            sconn = _search_conn(s["id"])
-            total += sconn.execute(
-                f"""SELECT COUNT(*) AS n FROM comments c
-                    JOIN posts p ON p.id = c.post_id
-                    WHERE {where}""",
-                (param,),
-            ).fetchone()["n"]
-            for r in sconn.execute(
-                f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
-                           p.caption AS post_caption, s.username AS source_username,
-                           s.name AS source_name
-                    FROM comments c
-                    JOIN posts p ON p.id = c.post_id
-                    JOIN sources s ON s.id = p.source_id
-                    WHERE {where}
-                    ORDER BY c.created_at DESC LIMIT ?""",
-                (param, offset + limit),  # over-fetch per source, merge below
-            ).fetchall():
-                hits.append(r)
-        hits.sort(key=lambda r: r["created_at"] or "", reverse=True)
-        rows = hits[offset:offset + limit]
-    return jsonify({"comments": [_row(r) for r in rows], "total": total})
+    # rows, not dicts: sqlite3.Row has no .get(), so read the column directly
+    def _platform(row):
+        return (row["platform"] if "platform" in row.keys() else "") or ""
+
+    src = db.get_source(db.get_conn(DATA_DIR, None), source)
+    if src is None:
+        return jsonify({"error": "Archive not found"}), 404
+
+    # the search runs inside that archive's own database file
+    conn = _search_conn(source)
+    where, params = _where_for(_platform(src))
+    rows = conn.execute(
+        f"""SELECT c.*, p.permalink, p.taken_at AS post_taken_at,
+                   p.caption AS post_caption, s.username AS source_username,
+                   s.name AS source_name
+            FROM comments c
+            JOIN posts p ON p.id = c.post_id
+            JOIN sources s ON s.id = p.source_id
+            WHERE {where}
+            ORDER BY c.created_at DESC
+            LIMIT ? OFFSET ?""",
+        [*params, limit, offset],
+    ).fetchall()
+    total = conn.execute(
+        f"""SELECT COUNT(*) AS n FROM comments c
+            JOIN posts p ON p.id = c.post_id
+            WHERE {where}""",
+        params,
+    ).fetchone()["n"]
+    return jsonify({"comments": [_row(r) for r in rows], "total": total,
+                    "source": source,
+                    "source_name": src["name"] or src["username"] or source})
 
 
 @app.get("/api/posts/<post_id>")

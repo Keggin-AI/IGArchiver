@@ -1437,10 +1437,14 @@ class InstagramArchiver:
                 finally:
                     if activity:
                         activity(f"i{pk}", None)
-        with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
-            for m in pool.map(fetch_media, stale):
-                if m is not None:
-                    medias.append(m)
+            # must stay inside `if stale:` — pool.map(fetch_media, ...) resolves
+            # the local name eagerly, so running it with an empty `stale`
+            # raised "local variable 'fetch_media' referenced before
+            # assignment" on every refresh where nothing had changed.
+            with ThreadPoolExecutor(max_workers=_live_workers()) as pool:
+                for m in pool.map(fetch_media, stale):
+                    if m is not None:
+                        medias.append(m)
             stats = self._archive_posts_parallel(
                 source_id, medias, progress, base=60.0, span=25.0,
                 label="Refreshing changed", activity=activity, cancel=cancel)

@@ -52,6 +52,24 @@ def _conn_key(path: str) -> str:
 
 
 def _new_conn(path: str) -> sqlite3.Connection:
+    """Open a connection with the pragmas this archive needs.
+
+    `isolation_level = None` puts the connection in autocommit: every
+    statement is its own transaction. That matters more than it looks.
+    Python's default opens an implicit transaction around DML, which means a
+    worker interrupted between an INSERT and the next conn.commit() — a
+    cancelled job, or the watchdog skipping a stalled item, which both raise
+    out of the middle of a comment walk — leaves the transaction (and the
+    database's single write lock) open. ThreadPoolExecutor reuses threads, so
+    that connection survives and every other worker starts failing with
+    "database is locked", losing their comments. Autocommit makes that
+    impossible. WAL + synchronous=NORMAL keeps it cheap, and it also means an
+    interruption keeps whatever was already ingested instead of discarding an
+    uncommitted batch.
+
+    Groups that genuinely need atomicity (replace_media) open an explicit
+    BEGIN IMMEDIATE transaction around themselves.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path, timeout=60)
     conn.row_factory = sqlite3.Row
@@ -59,6 +77,7 @@ def _new_conn(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=60000")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.isolation_level = None  # autocommit — never leak a write transaction
     return conn
 
 
@@ -421,22 +440,31 @@ def upsert_post(conn, row: dict) -> None:
 
 def replace_media(conn, post_id: str, files: list) -> None:
     """Replace the media-file rows of a post (idempotent re-archive).
-    Freshly downloaded files start out verified (verified_at = now)."""
-    conn.execute("DELETE FROM media_files WHERE post_id = ?", (post_id,))
-    now = files[0]["archived_at"] if files else None
-    conn.executemany(
-        """INSERT INTO media_files (post_id, position, kind, source_url,
-               local_path, sha256, size_bytes, archived_at, verified_at,
-               poster_path, poster_url)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        [
-            (post_id, f["position"], f["kind"], f["source_url"], f["local_path"],
-             f["sha256"], f["size_bytes"], f["archived_at"],
-             f["archived_at"] if f["local_path"] else None,
-             f.get("poster_path"), f.get("poster_url"))
-            for f in files
-        ],
-    )
+    Freshly downloaded files start out verified (verified_at = now).
+
+    This is the one write group that needs all-or-nothing semantics (a
+    delete followed by inserts), so it opens an explicit IMMEDIATE write
+    transaction — connections run in autocommit (see _new_conn)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM media_files WHERE post_id = ?", (post_id,))
+        conn.executemany(
+            """INSERT INTO media_files (post_id, position, kind, source_url,
+                   local_path, sha256, size_bytes, archived_at, verified_at,
+                   poster_path, poster_url)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (post_id, f["position"], f["kind"], f["source_url"],
+                 f["local_path"], f["sha256"], f["size_bytes"],
+                 f["archived_at"],
+                 f["archived_at"] if f["local_path"] else None,
+                 f.get("poster_path"), f.get("poster_url"))
+                for f in files
+            ],
+        )
+    except Exception:
+        conn.rollback()
+        raise
     conn.commit()
 
 

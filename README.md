@@ -23,8 +23,9 @@ when they were first archived / last refreshed.
 * Python 3.9+
 * An Instagram account you can log into (session is saved; the password is
   never stored)
-* For Facebook: a Graph API access token for the page(s) you administer —
-  see below
+* For Facebook: **nothing** — public pages archive logged-out in guest
+  mode. (Optionally, a Graph API token unlocks pages you administer — see
+  below)
 
 ## Setup & run
 
@@ -45,17 +46,29 @@ Open <http://127.0.0.1:5000>.
    (see below). If it's a user token with `pages_show_list`, all your managed
    pages show up as pills.
 3. **Archive a page** — pick the platform, enter the Instagram username or
-   Facebook page id, choose how many posts (0 = everything), hit *Archive*.
+   the Facebook page URL / name / id, choose how many posts (0 = everything),
+   hit *Archive*. Facebook needs no login: public pages archive in guest
+   mode.
    Progress streams in the browser.
 4. **Refresh** — on any source re-fetches the newest posts *and* re-scans the
    comments of every already-archived post, so comments that were left after
    the original archive get added. Like/comment counts are updated too.
    Media files are only downloaded once (failed downloads are retried).
 
-## Facebook token
+## Facebook guest mode (default)
 
-Facebook removed public page reading, so you need a token from
-[developers.facebook.com](https://developers.facebook.com):
+No setup — enter a page URL, name, or numeric id and archive. The app replays
+the same GraphQL calls an anonymous browser makes (feed pagination, the
+"all comments" list, reply expansion), paced conservatively through its own
+Facebook-specific rate limiter. Page sizes are server-capped (3 posts, 10
+comments per request), so large pages take a while — the progress bar and
+per-post tiles show it working.
+
+## Facebook token (optional, for managed pages)
+
+Guest mode reads public pages. For deeper fields on pages you administer, a
+token from [developers.facebook.com](https://developers.facebook.com) can be
+pasted in Settings:
 
 1. Create an app (type *Business*), add the **Facebook Login** product.
 2. Get a **User access token** with `pages_show_list` and `pages_read_engagement`

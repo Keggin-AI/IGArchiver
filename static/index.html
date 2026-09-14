@@ -66,7 +66,7 @@
         <option value="instagram">Instagram</option>
         <option value="facebook">Facebook</option>
       </select>
-      <input id="identifier" placeholder="username (instagram) or page id (facebook)" required>
+      <input id="identifier" placeholder="username (instagram) or facebook page URL / name / id" required>
       <input id="amount" type="number" min="0" max="1000" value="0" title="0 = all posts">
       <label class="check" title="Try without logging in — only works for public pages">
         <input id="guestMode" type="checkbox"> Guest
@@ -82,10 +82,11 @@
   <section id="sources" class="card">
     <h2>Archived sources</h2>
     <form id="commentSearchForm" class="comment-search">
-      <input id="commentSearch" placeholder="Search comments by @username across the whole archive…"
+      <select id="commentSearchScope" title="Which archive to search"></select>
+      <input id="commentSearch" placeholder="Search comments by poster name…"
              autocomplete="off">
       <select id="commentSearchBy" title="Search by">
-        <option value="username">@username</option>
+        <option value="username">poster</option>
         <option value="text">comment text</option>
       </select>
       <button type="submit">Search</button>

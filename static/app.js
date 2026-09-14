@@ -119,8 +119,10 @@ async function loadStatus() {
       $("#fbStatus").className = "status-line ok";
       loadFbPages();
     } else {
-      fbChip.textContent = "Facebook: no token";
-      fbChip.className = "chip bad";
+      fbChip.textContent = "Facebook: guest mode";
+      fbChip.className = "chip";
+      $("#fbStatus").textContent = "No token — public pages archive in guest mode (no login needed)";
+      $("#fbStatus").className = "status-line";
     }
   } catch (e) {
     toast(e.message, true);
@@ -298,8 +300,19 @@ $("#archiveForm").addEventListener("submit", async (e) => {
   }
 });
 
+// FB status banners are created lazily by the poll loop and would otherwise
+// outlive the job that justified them (a cooldown that starts near the end of
+// a run leaves a countdown counting down under a finished job)
+function clearFbBanners() {
+  for (const id of ["fb-cooldown-banner", "fb-throttle-banner"]) {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+  }
+}
+
 function watchJob(jid) {
   if (state.pollTimer) clearInterval(state.pollTimer);
+  clearFbBanners();
   const line = $("#jobLine");
   const barWrap = $("#jobBarWrap");
   const bar = $("#jobBar");
@@ -328,6 +341,41 @@ function watchJob(jid) {
   state.pollTimer = setInterval(async () => {
     try {
       const j = await api("/api/jobs/" + jid);
+      // FB rate-limit cooldown banner: the gate parks all workers, which
+      // looks like a hang — say so instead of staying silent
+      const cd = j.fb_cooldown;
+      let cdEl = document.getElementById("fb-cooldown-banner");
+      if (cd && cd.active) {
+        if (!cdEl) {
+          cdEl = document.createElement("div");
+          cdEl.id = "fb-cooldown-banner";
+          cdEl.className = "status-line";
+          cdEl.style.cssText = "color:#ffb347;font-weight:600;margin:4px 0";
+          line.parentNode.insertBefore(cdEl, line);
+        }
+        const mm = Math.floor(cd.seconds_left / 60), ss = cd.seconds_left % 60;
+        cdEl.textContent = `⏳ Facebook rate limit — cooling down ${mm}:${String(ss).padStart(2, "0")} (trip #${cd.trips}); job resumes automatically`;
+      } else if (cdEl) cdEl.remove();
+      // FB self-tuning pacing: show the shared request rate whenever pushback
+      // has slowed it, so "the archive got slower" reads as a deliberate
+      // backoff rather than a stall
+      const th = j.fb_throttle;
+      let thEl = document.getElementById("fb-throttle-banner");
+      const slowed = th && th.delay &&
+        (th.penalties > 0 || th.delay > (th.base || 0.6) * 1.2);
+      if (slowed) {
+        if (!thEl) {
+          thEl = document.createElement("div");
+          thEl.id = "fb-throttle-banner";
+          thEl.className = "status-line";
+          thEl.style.cssText = "color:#8fbc8f;font-weight:600;margin:4px 0";
+          line.parentNode.insertBefore(thEl, line);
+        }
+        const extra = th.penalties
+          ? ` after ${th.penalties} rate-limit response${th.penalties > 1 ? "s" : ""}`
+          : "";
+        thEl.textContent = `🐢 Facebook pacing: 1 request / ${th.delay}s${extra} — it speeds back up on its own`;
+      } else if (thEl) thEl.remove();
       line.textContent = `${Math.round(j.progress)}% — ${j.message}`;
       bar.style.width = Math.round(j.progress) + "%";
       // live per-post tiles: one per worker currently doing something
@@ -351,6 +399,7 @@ function watchJob(jid) {
       if (j.status === "done" || j.status === "error" || j.status === "cancelled") {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
+        clearFbBanners();
         line.classList.toggle("error", j.status !== "done");
         line.classList.remove("running");
         tiles.innerHTML = "";
@@ -358,6 +407,9 @@ function watchJob(jid) {
         if (j.status === "done") bar.style.width = "100%";
         setTimeout(() => barWrap.classList.add("hidden"), 1500);
         addJobLog(j);
+        const nfail = (j.skipped || []).length
+          + ((j.result && j.result.failed_posts) || []).length;
+        showRerunBtn(jid, nfail, (j.result && j.result.failed_posts) || []);
         loadSources();
         if (state.currentSource) loadPosts(state.currentSource, true);
       }
@@ -374,6 +426,41 @@ function addJobLog(j) {
   while (log.children.length > 5) log.lastChild.remove();
 }
 
+function showRerunBtn(jid, nfail, failedPosts) {
+  let btn = $("#jobRerun");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "jobRerun";
+    btn.className = "secondary hidden";
+    btn.textContent = "Rerun failed";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Starting…";
+      try {
+        const d = await api(`/api/jobs/${jid}/rerun`, { method: "POST" });
+        toast(`Rerunning ${d.posts.length} post(s)`);
+        watchJob(d.job_id);
+      } catch (e) {
+        toast(e.message, true);
+        btn.disabled = false;
+        btn.textContent = "Rerun failed";
+      }
+    });
+    $("#jobLog").before(btn);
+  }
+  if (nfail > 0) {
+    btn.classList.remove("hidden");
+    btn.disabled = false;
+    btn.textContent = `Rerun ${nfail} failed post${nfail === 1 ? "" : "s"}`;
+    btn.title = failedPosts.length
+      ? "Re-archive: " + failedPosts.slice(0, 5).join(", ")
+        + (failedPosts.length > 5 ? "…" : "")
+      : "Re-archive the posts that were skipped or failed";
+  } else {
+    btn.classList.add("hidden");
+  }
+}
+
 // ---------- sources ----------
 async function loadSources() {
   try {
@@ -385,29 +472,61 @@ async function loadSources() {
   }
 }
 
-// ---------- global comment search ----------
+// ---------- comment search (one archive at a time) ----------
 
 let commentSearchAbort = null;
+
+// The search runs against a single archive: each source has its own database
+// file, so "who commented" is a per-archive question. The picker keeps itself
+// pointed at the archive you have open, falling back to the first one.
+function syncCommentScope() {
+  const sel = $("#commentSearchScope");
+  const keep = sel.value && state.sources.some((s) => s.id === sel.value)
+    ? sel.value : null;
+  const pick = keep || state.currentSource
+    || (state.sources[0] ? state.sources[0].id : "");
+  sel.innerHTML = "";
+  state.sources.forEach((s) => {
+    const o = document.createElement("option");
+    o.value = s.id;
+    o.textContent = (s.name || s.username || s.id)
+      + (s.platform === "facebook" ? " · Facebook" : " · Instagram");
+    sel.appendChild(o);
+  });
+  if (pick) sel.value = pick;
+  const none = state.sources.length === 0;
+  sel.disabled = none;
+  $("#commentSearch").disabled = none;
+  $("#commentSearch").placeholder = none
+    ? "Archive something first"
+    : "Search comments by poster name…";
+}
 
 async function runCommentSearch(offset = 0) {
   const q = $("#commentSearch").value.trim();
   if (!q) return;
   const by = $("#commentSearchBy").value;
+  const source = $("#commentSearchScope").value;
   const box = $("#commentResults");
   box.classList.remove("hidden");
+  if (!source) return;
   if (offset === 0) box.innerHTML = '<div class="empty">Searching…</div>';
   if (commentSearchAbort) commentSearchAbort.abort();
   commentSearchAbort = new AbortController();
   try {
-    const d = await api(`/api/comments/search?q=${encodeURIComponent(q)}&by=${by}&offset=${offset}&limit=50`,
+    const d = await api(`/api/comments/search?q=${encodeURIComponent(q)}&by=${by}`
+                        + `&source=${encodeURIComponent(source)}`
+                        + `&offset=${offset}&limit=50`,
                         { signal: commentSearchAbort.signal });
     if (offset === 0) box.innerHTML = "";
     const head = document.createElement("div");
     head.className = "search-head";
-    head.textContent = `${d.total} comment${d.total === 1 ? "" : "s"} ${by === "username" ? "from" : "matching"} "${q}"`;
+    head.textContent = `${d.total} comment${d.total === 1 ? "" : "s"} `
+      + `${by === "username" ? "from" : "matching"} "${q}" in `
+      + `${d.source_name || source}`;
     if (offset === 0) box.appendChild(head);
     if (!d.comments.length && offset === 0) {
-      box.innerHTML += '<div class="empty">No matches in the archive.</div>';
+      box.innerHTML += '<div class="empty">No matches in this archive.</div>';
       return;
     }
     d.comments.forEach((c) => box.appendChild(commentResultCard(c)));
@@ -472,6 +591,12 @@ $("#commentSearchForm").addEventListener("submit", (e) => {
   e.preventDefault();
   runCommentSearch(0);
 });
+// switching archive invalidates the results on screen
+$("#commentSearchScope").addEventListener("change", () => {
+  $("#commentResults").classList.add("hidden");
+  $("#commentResults").innerHTML = "";
+  if ($("#commentSearch").value.trim().length >= 2) runCommentSearch(0);
+});
 let searchDebounce = null;
 $("#commentSearch").addEventListener("input", () => {
   clearTimeout(searchDebounce);
@@ -481,6 +606,8 @@ $("#commentSearch").addEventListener("input", () => {
 });
 
 function renderSources() {
+  // keep the comment-search picker in step with the archive list
+  syncCommentScope();
   const list = $("#sourceList");
   list.innerHTML = "";
   if (!state.sources.length) {
@@ -534,6 +661,22 @@ function renderSources() {
       refreshSource(s.id);
     });
 
+    // Facebook only: refresh can never re-fetch a post that was archived
+    // without media (it only hands the media step the newest posts), so those
+    // posts need an explicit walking pass. Hidden on Instagram, which has no
+    // equivalent gap.
+    if (s.platform === "facebook") {
+      const btnMedia = document.createElement("button");
+      btnMedia.className = "secondary";
+      btnMedia.textContent = "Repair media";
+      btnMedia.title = "Re-fetch media for archived posts that have none";
+      btnMedia.addEventListener("click", (e) => {
+        e.stopPropagation();
+        repairMedia(s.id);
+      });
+      actions.append(btnMedia);
+    }
+
     const btnDel = document.createElement("button");
     btnDel.className = "danger";
     btnDel.textContent = "×";
@@ -563,6 +706,24 @@ async function refreshSource(sourceId) {
   }
 }
 
+async function repairMedia(sourceId) {
+  if (!confirm(
+    "Re-fetch media for every archived post that has none?\n\n" +
+    "This walks the page feed far enough back to reach them, and is safe to " +
+    "re-run: posts that already hold their media are left alone."
+  )) return;
+  try {
+    const d = await api(`/api/sources/${encodeURIComponent(sourceId)}/repair-media`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    toast("Media repair started");
+    watchJob(d.job_id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function deleteSource(sourceId) {
   if (!confirm("Remove this source (and its posts/comments) from the archive index?\nMedia files on disk are kept.")) return;
   try {
@@ -580,6 +741,7 @@ async function deleteSource(sourceId) {
 // ---------- posts ----------
 function openSource(sourceId) {
   state.currentSource = sourceId;
+  syncCommentScope();  // search this archive, not whichever was picked before
   state.postsOffset = 0;
   state.tagFilter = "";
   state.selectedPosts.clear();

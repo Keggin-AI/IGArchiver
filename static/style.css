@@ -296,6 +296,13 @@ select.comment-sort:focus { outline: none; border-color: var(--accent); }
   display: flex; gap: 6px; margin: 10px 0 4px;
 }
 .comment-search input { flex: 1; }
+/* which archive the search runs against: names can be long, so cap it and let
+   the text truncate rather than squeezing the query box */
+.comment-search #commentSearchScope {
+  flex: 0 1 auto; min-width: 132px; max-width: 34%;
+  text-overflow: ellipsis;
+}
+.comment-search #commentSearchScope:disabled { opacity: .55; }
 .comment-results {
   margin: 8px 0 4px; padding: 6px 0;
   border-top: 1px solid var(--border);
