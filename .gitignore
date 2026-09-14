@@ -1,8 +1,26 @@
-.venv/
+# Scratch output from probes and dev runs
+*.out
+job_dump.json
+probe_comment_body.json
+
+# Server logs
+server.log
+server.log.*
+server.err.log
+server.err.*
+server.out
+server.out.log
+install.log
+
+# Local test probes (kept out of the repo)
+dev_probes/
+
+# Runtime data (archives, models, job state)
 data/
+.jobs/
+.freebuff/
+
+# Python
 __pycache__/
 *.pyc
-install.log
-server.log
-.freebuff/
-server.log.err
+.venv/
