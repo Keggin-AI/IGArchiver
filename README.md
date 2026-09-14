@@ -29,14 +29,34 @@ when they were first archived / last refreshed.
 
 ## Setup & run
 
+### One click (Windows)
+
+Double-click **`start.bat`**. It finds your Python install, creates a virtual
+environment, installs dependencies, starts the server, and opens the UI.
+On first run it also downloads the analysis model (~110 MB) from HuggingFace
+in the background, so topic tagging and campaign detection are ready the
+first time you click Analyze.
+
+Only prerequisite: **Python 3.9–3.12** from <https://www.python.org/downloads/>
+(tick "Add python.exe to PATH" during install).
+
+### Manual
+
 ```bat
-cd D:\Freebuff Projects\IGARCHIVE
+git clone https://github.com/Keggin-AI/IGArchiver
+cd IGArchiver
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python app.py
 ```
 
 Open <http://127.0.0.1:5000>.
+
+The analysis models (used for post topics and bot/campaign detection) are
+**not** in the repo — they download automatically from HuggingFace on first
+startup (~110 MB, cached under `data/models/`). Archiving works before and
+without the download; analysis falls back to hashtag-only tags until the
+model is present.
 
 ## Using it
 

@@ -10,6 +10,7 @@ Everything (database, media files, sessions) lives under ./data.
 import json
 import logging
 import os
+import threading
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
@@ -963,9 +964,26 @@ def api_author_comments(author_id):
     return jsonify({"comments": hits[:500], "total": len(hits)})
 
 
+def _prefetch_models():
+    """Background model download at startup so the first Analyze click never
+    blocks on a 110 MB fetch. Failure is silent — analysis still works via
+    its own inline ensure_models() call."""
+    try:
+        status = analysis_models.ensure_models(DATA_DIR)
+        missing = [f["file"] for f in status if not f["present"]]
+        if missing:
+            logging.warning("model prefetch incomplete: %s", missing)
+        else:
+            logging.info("analysis models ready")
+    except Exception:
+        logging.warning("model prefetch failed (will retry on first analysis)",
+                        exc_info=True)
+
+
 if __name__ == "__main__":
     os.makedirs(DATA_DIR, exist_ok=True)
     db.get_conn(DATA_DIR, None)  # create index schema up front
+    threading.Thread(target=_prefetch_models, daemon=True).start()
     # Bind to all interfaces so phones/laptops on the same LAN can open the
     # archive too (e.g. http://<this-pc-ip>:5000). No auth: keep it LAN-only
     # and don't port-forward it to the internet.

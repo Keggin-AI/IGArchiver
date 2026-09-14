@@ -6,3 +6,6 @@ curl_cffi>=0.13.0
 # onnxruntime at 1.19.2 (verified: coexists with numpy 2.x, cp39 wheel exists)
 onnxruntime==1.19.2
 tokenizers>=0.22,<0.23
+# model download from HuggingFace on first run (also a tokenizers dep, but
+# pinned explicitly because first-run auto-download depends on it)
+huggingface_hub>=0.26
