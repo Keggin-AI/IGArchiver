@@ -21,11 +21,12 @@ when they were first archived / last refreshed.
 ## Requirements
 
 * Python 3.9+
-* An Instagram account you can log into (session is saved; the password is
-  never stored)
 * For Facebook: **nothing** — public pages archive logged-out in guest
   mode. (Optionally, a Graph API token unlocks pages you administer — see
   below)
+* For Instagram: an account to log in with (session is saved; the password
+  is never stored). Instagram archiving is **optional** — if you only use
+  Facebook, no Instagram account is needed.
 
 ## Setup & run
 
@@ -60,8 +61,10 @@ model is present.
 
 ## Using it
 
-1. **Settings → Instagram login** — enter your credentials once. The session
-   is saved to `data/sessions/ig_session.json` and reused afterwards.
+1. **Optional: Settings → Instagram login** — only if you want to archive
+   Instagram profiles. Enter your credentials once; the session is saved to
+   `data/sessions/ig_session.json` and reused afterwards. Facebook never
+   needs this.
 2. **Settings → Facebook token** — paste a Graph API access token
    (see below). If it's a user token with `pages_show_list`, all your managed
    pages show up as pills.
